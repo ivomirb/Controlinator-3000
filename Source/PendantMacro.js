@@ -14,6 +14,13 @@ const ARDUINO_RESETS_ON_CONNECT = false;
 // The downside is the loss of some responsiveness for the Up and Down buttons.
 const SAFE_PROBE_JOG = true;
 
+// There is a bug in classic Grbl that leaves the controller in a weird state after the probe is touched.
+// The symptoms are: Ctrl+X causes an alarm even though the state is Idle. Next jog goes into Run state. Like it is in motion, but Idle.
+// Because of the bug, if the Z Down stops on contact, the next Z Up uses Run state and can't be stopped with regular jog stop.
+// This flag enables a hack that retracts 0.01mm after an unexpected contact during Z Down.
+// This may not be necessary for GrblHAL
+const SAFE_PROBE_JOG_GRBL = true;
+
 // The step size for changing the feed or speed override. Smaller number allows for more precise control
 const WHEEL_OVERRIDE_STEP = 5; // 5% per click
 
@@ -72,7 +79,6 @@ var g_PendantRomSettings = GetDefaultRomSettings();
 var g_TloRefZ = undefined; // absolute Z of the tool probe measured with the reference tool
 var g_ProbeZDownFeed = 50; // feed rate for the Z Down button (in % of $112)
 var g_ProbeJog; // -1 - up, 1 - down
-var g_LastProbeZ;
 var g_IgnoreAlarm = false;
 
 // This table must match the names and order in MachineStatus.h
@@ -998,18 +1004,21 @@ function HandleProbeCommand(command)
 		{
 			return;
 		}
+		var gcode;
 		if (g_PendantSettings.safeLimits)
 		{
 			var limits = GetSafeLimits('Z');
 			if (laststatus.machine.position.work.z + laststatus.machine.position.offset.z < limits.max)
 			{
 				gcode = "$J=G53 G21 G90 Z" + limits.max.toFixed(3) + " F" + grblParams.$112;
-				sendGcode(gcode);
 			}
 		}
 		else
 		{
-			var gcode = "$J=G21 G91 Z100" + " F" + grblParams.$112;
+			gcode = "$J=G21 G91 Z100" + " F" + grblParams.$112;
+		}
+		if (gcode)
+		{
 			sendGcode(gcode);
 		}
 		g_ProbeJog = 1;
@@ -1049,7 +1058,10 @@ function HandleProbeCommand(command)
 				gcode = "$J=G21 G91 Z-100" + " F" + feed.toFixed(0);
 			}
 		}
-		sendGcode(gcode);
+		if (gcode)
+		{
+			sendGcode(gcode);
+		}
 		g_ProbeJog = -1;
 		if (SAFE_PROBE_JOG)
 		{
@@ -1059,6 +1071,10 @@ function HandleProbeCommand(command)
 				// clear the probe jog if the probe is touched
 				g_ProbeJog = undefined;
 				socket.off('prbResult');
+				if (SAFE_PROBE_JOG_GRBL && probe.state == 1)
+				{
+					sendGcode("G0 G91 G21 Z0.01\nG4 P0");
+				}
 			});
 		}
 	}
@@ -1066,7 +1082,7 @@ function HandleProbeCommand(command)
 	{
 		if (g_ProbeJog != undefined)
 		{
-			socket.emit('stop', SAFE_PROBE_JOG ? 'stop' : 'jog');
+			socket.emit('stop', (SAFE_PROBE_JOG && g_ProbeJog == -1) ? 'stop' : 'jog');
 			g_ProbeJog = undefined;
 		}
 	}
@@ -1091,7 +1107,6 @@ function HandleProbeCommand(command)
 			var settings = (probeType == 0 || probeType == 3) ? g_PendantSettings.zProbe : g_PendantSettings.toolProbe;
 			var feed = Math.max(Math.min(settings.seek1.feed, grblParams.$112), 10);
 			var gcode = "G38.3 G21 G91 Z-" + settings.seek1.travel.toFixed(3) + " F" + feed.toFixed(0);
-			g_LastProbeZ = undefined;
 			socket.off('prbResult');
 			sendGcode(gcode);
 
@@ -1145,12 +1160,8 @@ function HandleProbeCommand(command)
 					else
 					{
 						// finished (single pass)
-						g_LastProbeZ = probe.z;
-						socket.emit('runJob', {
-							data: gcode,
-							isJob: false,
-							completedMsg: "Probe Complete" + probeType,
-							fileName: ""
+						socket.emit('runJob', {data: gcode}, (success) => {
+							if (success) HandleProbeJobComplete(probeType, probe.z);
 						});
 						socket.off('prbResult');
 					}
@@ -1181,12 +1192,8 @@ function HandleProbeCommand(command)
 					}
 
 					// finished (dual pass)
-					g_LastProbeZ = probe.z;
-					socket.emit('runJob', {
-						data: gcode,
-						isJob: false,
-						completedMsg: "Probe Complete" + probeType,
-						fileName: ""
+					socket.emit('runJob', {data: gcode}, (success) => {
+						if (success) HandleProbeJobComplete(probeType, probe.z);
 					});
 					socket.off('prbResult');
 				}
@@ -1686,13 +1693,30 @@ function TryComHandler(data)
 	}
 }
 
+function ClosePort(port)
+{
+	var timeout;
+	function closePortInternal()
+	{
+		if (timeout != undefined)
+		{
+			port.close();
+			clearTimeout(timeout);
+			timeout = undefined;
+		}
+	}
+
+	timeout = setTimeout(closePortInternal, 500);
+	port.drain(closePortInternal);
+}
+
 // Cleans up the current connection attempt
 function CloseCurrentPort()
 {
 	if (g_CurrentTryPort)
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("No response from port ", g_CurrentTryPort.path); }
-		g_CurrentTryPort.drain(g_CurrentTryPort.close());
+		ClosePort(g_CurrentTryPort);
 		g_CurrentTryPort = undefined;
 		if (g_CurrentTryParser)
 		{
@@ -1786,7 +1810,7 @@ window.DisconnectPendant = function()
 	if (g_PendantPort)
 	{
 		WritePort("BYE");
-		g_PendantPort.drain(g_PendantPort.close());
+		ClosePort(g_PendantPort);
 		g_PendantPort = undefined;
 		g_SerialQueue = [];
 		g_bSerialPending = false;
@@ -2944,7 +2968,7 @@ var pendantButton = `
           <i class="fas fa-mobile-alt fg-blue"></i>
         </span>
       </span>
-      <span class="caption grblmode">Pendant</span>
+      <span class="caption grblmode">Pendant<br>&nbsp;</span>
     </button>
     <ul class="ribbon-dropdown" data-role="dropdown" data-duration="100">
       <li class="" id="ConnectPendant" onclick="ConnectPendant();"><a href="#">Connect</a></li>
@@ -2959,7 +2983,7 @@ var pendantButton = `
 // Cleans up old instance of the plugin. useful when iterating on the code
 function CleanupOldVersion()
 {
-	if ($('#pendant'))
+	if ($('#pendant').length > 0)
 	{
 		$('#DisconnectPendant').click();
 		$('#pendant').parent().parent().remove();
@@ -3021,5 +3045,8 @@ function InitializePendantPlugin()
 	}, 1000);
 }
 
-CleanupOldVersion()
-InitializePendantPlugin()
+$(document).ready(function()
+{
+	CleanupOldVersion();
+	InitializePendantPlugin();
+});

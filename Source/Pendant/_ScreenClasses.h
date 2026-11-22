@@ -150,7 +150,7 @@ private:
 
 // 1 - Step moves to button 4, WCS is removed
 // 2 - Step moves to button 7, WCS and Back share button 4
-#define JOG_4AXIS_VARIANT 2
+#define JOG_4AXIS_VARIANT 1
 
 // This screen allows for jogging the X/Y/Z axis with the wheel and the joystick
 class JogScreen : public BaseScreen
