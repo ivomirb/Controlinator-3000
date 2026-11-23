@@ -184,12 +184,12 @@ function ClearStatusCache()
 function GenerateStatusString(s)
 {
 	// main status string - STATUS:<grbl status>|workX,workY,workZ|feed%,rpm%,realFeed,realRpm
-	var status;
+	let status;
 	if (s.comms.connectionStatus == 0)
 	{
 		status = g_StatusMap.Disconnected;
 	}
-	else if (s.comms.connectionStatus == 5 && g_ErrorListeners == undefined)
+	else if (s.comms.connectionStatus == 5)
 	{
 		status = g_StatusMap.Alarm;
 	}
@@ -210,7 +210,7 @@ function GenerateStatusString(s)
 		status = 0;
 	}
 
-	var str = "STATUS:" + status + "|"
+	let str = "STATUS:" + status + "|"
 		+ s.machine.position.work.x.toFixed(3) + ","
 		+ s.machine.position.work.y.toFixed(3) + ","
 		+ s.machine.position.work.z.toFixed(3)
@@ -229,11 +229,11 @@ function GenerateStatusString(s)
 // Generates a string for the secondary status (values that change less often)
 function GenerateStatus2String(s)
 {
-	var tlo = g_PendantSettings.zProbe.style == "default" ? 0 : 1;
+	let tlo = g_PendantSettings.zProbe.style == "default" ? 0 : 1;
 	if (g_PendantSettings.toolProbe.style != "disable")
 	{
 		tlo += g_TloRefZ == undefined ? 2 : 6;
-		var distance = g_PendantSettings.toolProbe.randomXY > 0 ? g_PendantSettings.toolProbe.randomXY + 1 : 1;
+		const distance = g_PendantSettings.toolProbe.randomXY > 0 ? g_PendantSettings.toolProbe.randomXY + 1 : 1;
 		if (Math.abs(s.machine.position.work.x + s.machine.position.offset.x - g_PendantSettings.toolProbe.location.X) <= distance &&
 				Math.abs(s.machine.position.work.y + s.machine.position.offset.y - g_PendantSettings.toolProbe.location.Y) <= distance)
 		{
@@ -246,7 +246,7 @@ function GenerateStatus2String(s)
 	}
 
 	// secondary status string - STATUS2:[J][H][P]<tlo>offsetX,offsetY,offsetZ
-	var str = "STATUS2:"
+	let str = "STATUS2:"
 		+ (lastJobStartTime ? "J" : "")
 		+ (s.machine.modals.homedRecently ? "H" : "")
 		+ (s.machine.inputs.includes('P') ? "P" : "")
@@ -266,7 +266,7 @@ function PushStatus(status)
 {
 	if (g_PendantPort)
 	{
-		var statusStr = GenerateStatusString(status);
+		let statusStr = GenerateStatusString(status);
 		if (g_LastStatusStr != statusStr)
 		{
 			WritePort(statusStr);
@@ -293,9 +293,9 @@ function HandleStatus(status)
 // Handles progress update
 function HandleQueueStatus(data)
 {
-	var left = data[0]
-	var total = data[1]
-	var done = total - left;
+	const left = data[0];
+	const total = data[1];
+	const done = total - left;
 	g_JobProgress = done / total * 100;
 }
 
@@ -316,10 +316,10 @@ function HandleJobComplete(data)
 	if (!data.failed && data.jobStartTime && data.jobEndTime && laststatus.comms.runStatus != "Alarm")
 	{
 		// this is a real job
-		var runTime = data.jobEndTime - data.jobStartTime;
-		var seconds = Math.floor((runTime / 1000) % 60);
-		var minutes = Math.floor((runTime / (1000 * 60)) % 60);
-		var hours = Math.floor((runTime / (1000 * 60 * 60)) % 24);
+		const runTime = data.jobEndTime - data.jobStartTime;
+		let seconds = Math.floor((runTime / 1000) % 60);
+		let minutes = Math.floor((runTime / (1000 * 60)) % 60);
+		let hours = Math.floor((runTime / (1000 * 60 * 60)) % 24);
 
 		hours = (hours < 10) ? "0" + hours : hours;
 		minutes = (minutes < 10) ? "0" + minutes : minutes;
@@ -379,13 +379,13 @@ function ShowPendantDialog(dialog)
 	{
 		g_NextDialogId = 1;
 	}
-	var str = "DIALOG:" + g_DialogId + "|";
+	let str = "DIALOG:" + g_DialogId + "|";
 	if (dialog.title != undefined)
 	{
 		str += dialog.title.replaceAll('|', '_').substring(0, 18);
 	}
 	str += "|";
-	for (var line = 0; line < 3; line++)
+	for (let line = 0; line < 3; line++)
 	{
 		if (dialog.text && dialog.text.length > line)
 		{
@@ -413,32 +413,29 @@ function PushSettings(pushRomSettings)
 	// main settings
 	if (g_PendantSettings.displayUnits == "inches")
 	{
-		var str = "UNITS:I";
-		var steps = g_PendantSettings.wheelStepsIn;
-		for (var idx = 0; idx < steps.length; idx++)
+		let str = "UNITS:I";
+		for (const step of g_PendantSettings.wheelStepsIn)
 		{
-			str += "|" + (steps[idx]*1000).toFixed(0);
+			str += "|" + (step*1000).toFixed(0);
 		}
 		WritePort(str);
 	}
 	else
 	{
-		var str = "UNITS:M";
-		var steps = g_PendantSettings.wheelStepsMm;
-		for (var idx = 0; idx < steps.length; idx++)
+		let str = "UNITS:M";
+		for (const step of g_PendantSettings.wheelStepsMm)
 		{
-			str += "|" + (steps[idx]*100).toFixed(0);
+			str += "|" + (step*100).toFixed(0);
 		}
 		WritePort(str);
 	}
 
 	if (g_PendantSettings.axisCount == 4)
 	{
-		var str = "ANGLES:4";
-		var steps = g_PendantSettings.wheelStepsDeg;
-		for (var idx = 0; idx < steps.length; idx++)
+		let str = "ANGLES:4";
+		for (const step of g_PendantSettings.wheelStepsDeg)
 		{
-			str += "|" + (steps[idx]*100).toFixed(0);
+			str += "|" + (step*100).toFixed(0);
 		}
 		WritePort(str);
 	}
@@ -448,20 +445,20 @@ function PushSettings(pushRomSettings)
 	}
 
 	// macros
-	var str = "";
-	var flags = 0;
-	for (var idx = 1; idx <= 7; idx++)
+	let str = "";
+	let flags = 0;
+	for (let idx = 1; idx <= 7; idx++)
 	{
-		var macro = g_PendantSettings["macro" + idx];
+		const macro = g_PendantSettings["macro" + idx];
 		str += "|";
 		if (macro.name != "")
 		{
-			var hold = macro.hold;
+			const hold = macro.hold;
 			if (hold)
 			{
 				flags |= 1 << (idx-1);
 			}
-			var label = macro.label.replaceAll('|', '_');
+			let label = macro.label.replaceAll('|', '_');
 			if (label == "")
 			{
 				label = "MACRO " + idx;
@@ -487,9 +484,9 @@ function IsSafeAbsoluteMove(value, delta, axis, bInches)
 		return true;
 	}
 
-	var limits = GetSafeLimits(axis);
-	var min = limits.min;
-	var max = limits.max;
+	const limits = GetSafeLimits(axis);
+	let min = limits.min;
+	let max = limits.max;
 	if (axis == 'A' && min == max)
 	{
 		return true;
@@ -511,9 +508,9 @@ function ClampSafeAbsoluteMove(value, delta, axis, bInches)
 		return value + delta;
 	}
 
-	var limits = GetSafeLimits(axis);
-	var min = limits.min;
-	var max = limits.max;
+	const limits = GetSafeLimits(axis);
+	let min = limits.min;
+	let max = limits.max;
 	if (axis == 'A' && min == max)
 	{
 		return value + delta;
@@ -535,16 +532,6 @@ function ClampSafeAbsoluteMove(value, delta, axis, bInches)
 
 	return value;
 }
-
-// Jogging with the wheel
-var g_JogAxis; // 'X', 'Y' or 'Z'
-var g_JogStep;
-var g_bJogInches;
-var g_JogWLocation; // the last submitted target for g_JogAxis
-var g_JogWQueue; // number of queued steps along g_JogAxis
-var g_JogWTimer;
-var g_LastWheelMoveTime;
-var g_ErrorListeners;
 
 // Jogging with joystick
 var g_JogJoystick = {X: 0, Y: 0}; // last received joystick position
@@ -579,18 +566,18 @@ function HandleJogCommand(command)
 	{
 		// go to zero
 		if (laststatus.comms.runStatus != "Idle") { return; }
-		var space = command[1]; // L or G
+		const space = command[1]; // L or G
 		if (space != 'L' && space != 'G') { return; }
-		var work = space == 'L';
+		const work = space == 'L';
 
-		var axis = command[2]; // X/Y/Z/A
+		const axis = command[2]; // X/Y/Z/A
 		if ("XYZA".indexOf(axis) == -1) { return; }
-		var axisL = axis.toLowerCase();
+		const axisL = axis.toLowerCase();
 
-		var pos = laststatus.machine.position;
-		var globalValue = pos.work[axisL] + pos.offset[axisL];
+		const pos = laststatus.machine.position;
+		const globalValue = pos.work[axisL] + pos.offset[axisL];
 
-		var newValue;
+		let newValue;
 		if (work)
 		{
 			newValue = ClampSafeAbsoluteMove(globalValue, -pos.work[axisL], axis, false) - pos.offset[axisL];
@@ -600,7 +587,7 @@ function HandleJogCommand(command)
 			newValue = ClampSafeAbsoluteMove(globalValue, -globalValue, axis, false);
 		}
 
-		var feedT;
+		let feedT;
 		switch (axis)
 		{
 			case "X": feedT = grblParams.$110; break;
@@ -611,7 +598,7 @@ function HandleJogCommand(command)
 
 		// absolute move, work or machine, mm
 		// use max speed allowed by the axis
-		var gcode = "$J=G90 G21 " + (work ? "" : "G53 ") + axis + newValue.toFixed(3) + " F" + feedT;
+		const gcode = "$J=G90 G21 " + (work ? "" : "G53 ") + axis + newValue.toFixed(3) + " F" + feedT;
 		sendGcode(gcode);
 		return;
 	}
@@ -621,31 +608,31 @@ function HandleJogCommand(command)
 		// align to nearest
 		if (laststatus.comms.runStatus != "Idle") { return; }
 
-		var units = command[1]; // M or I
+		const units = command[1]; // M or I
 		if ("IMA".indexOf(units) == -1) { return; }
-		var bInches = units == 'I';
+		const bInches = units == 'I';
 
-		var space = command[2]; // L or G
+		const space = command[2]; // L or G
 		if (space != 'L' && space != 'G') { return; }
-		var work = space == 'L';
+		const work = space == 'L';
 
-		var axis = command[3]; // X/Y/Z/A
+		const axis = command[3]; // X/Y/Z/A
 		if ("XYZA".indexOf(axis) == -1) { return; }
-		var axisL = axis.toLowerCase();
+		const axisL = axis.toLowerCase();
 
-		var step = Number(command.substring(4));
+		const step = Number(command.substring(4));
 
-		var pos = laststatus.machine.position;
-		var globalValue = pos.work[axisL] + pos.offset[axisL];
+		const pos = laststatus.machine.position;
+		let globalValue = pos.work[axisL] + pos.offset[axisL];
 		if (bInches) { globalValue /= 25.4; }
 
-		var oldValue = globalValue;
+		let oldValue = globalValue;
 		if (work)
 		{
 			oldValue -= bInches ? (pos.offset[axisL] / 25.4) : pos.offset[axisL];
 		}
 
-		var roundedValue = Math.round(oldValue / step) * step;
+		let roundedValue = Math.round(oldValue / step) * step;
 		if (!IsSafeAbsoluteMove(globalValue, roundedValue - oldValue, axis, bInches))
 		{
 			// rounded position not safe, try rounding in the other direction
@@ -656,7 +643,7 @@ function HandleJogCommand(command)
 			}
 		}
 
-		var feedT;
+		let feedT;
 		switch (axis)
 		{
 			case "X": feedT = grblParams.$110; break;
@@ -667,7 +654,7 @@ function HandleJogCommand(command)
 		feedT /= bInches ? 25.4 : 1;
 
 		// absolute move, work or machine, inches or mm
-		var gcode = "$J=G90 " + (work ? "" : "G53 ") + (bInches ? "G20 " : "G21 ") + axis + roundedValue.toFixed(3) + " F" + feedT;
+		const gcode = "$J=G90 " + (work ? "" : "G53 ") + (bInches ? "G20 " : "G21 ") + axis + roundedValue.toFixed(3) + " F" + feedT;
 		sendGcode(gcode);
 		return;
 	}
@@ -675,20 +662,20 @@ function HandleJogCommand(command)
 	if (command[0] == 'W')
 	{
 		// hand wheel
-		var units = command[1]; // M or I
+		const units = command[1]; // M or I
 		if ("IMA".indexOf(units) == -1) { return; }
-		var inches = units == 'I';
+		const inches = units == 'I';
 
-		var space = command[2]; // L or G
+		const space = command[2]; // L or G
 		if (space != 'L' && space != 'G') { return; }
-		var work = space == 'L';
+		const work = space == 'L';
 
-		var axis = command[3]; // X/Y/Z
+		const axis = command[3]; // X/Y/Z
 		if ("XYZA".indexOf(axis) == -1) { return; }
 
-		var mul = command.indexOf('*');
-		var count = Number(command.substring(4, mul));
-		var step = Number(command.substring(mul + 1));
+		const mul = command.indexOf('*');
+		let count = Number(command.substring(4, mul));
+		let step = Number(command.substring(mul + 1));
 		if (count < 0)
 		{
 			count = -count;
@@ -696,7 +683,7 @@ function HandleJogCommand(command)
 		}
 		step *= inches ? 25.4 : 1;
 
-		var speed;
+		let speed;
 		switch (axis)
 		{
 			case "X": speed = grblParams.$110; break;
@@ -727,7 +714,7 @@ function HandleJogCommand(command)
 	if (command.startsWith("JXY") || command.startsWith("NXY"))
 	{
 		// joystick input
-		var xy = command.substring(3).split(',').map((x) => parseFloat(x));
+		const xy = command.substring(3).split(',').map((x) => parseFloat(x));
 		if (xy[0] != 0 || xy[1] != 0)
 		{
 			if (!g_JogXYSettings)
@@ -758,11 +745,6 @@ function HandleJogCommand(command)
 			g_JogXYSettings = false;
 			socket.emit('analogJog', {stop: true});
 		}
-		else if (g_JogXYSettings)
-		{
-			g_JogXYSettings = false;
-			socket.emit('analogJog', {stop: true});
-		}
 		return;
 	}
 }
@@ -779,7 +761,7 @@ function HandleJobMenu()
 		return;
 	}
 
-	var OnEnterJobMenu = $('#pendant').prop('OnEnterJobMenu');
+	const OnEnterJobMenu = $('#pendant').prop('OnEnterJobMenu');
 	if (OnEnterJobMenu != undefined)
 	{
 		OnEnterJobMenu(HandleJobMenuPart2);
@@ -794,7 +776,7 @@ function HandleJobMenuPart2()
 {
 	if (g_PendantSettings.jobChecklist && g_PendantSettings.jobChecklist.length > 0)
 	{
-		var text = g_PendantSettings.jobChecklist.split('|').map((x) => CHAR_UNCHECKED + " " + x.substring(0, 16)).slice(0, 3);
+		const text = g_PendantSettings.jobChecklist.split('|').map((x) => CHAR_UNCHECKED + " " + x.substring(0, 16)).slice(0, 3);
 		ShowPendantDialog({
 			title: "Job Checklist",
 			text: text,
@@ -848,8 +830,8 @@ function HandleJobCommand(command)
 function SetupProbeMode(probeType)
 {
 	// validate probe settings
-	var settings  = (probeType == 0 || probeType == 3) ? g_PendantSettings.zProbe : g_PendantSettings.toolProbe;
-	var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+	const settings  = (probeType == 0 || probeType == 3) ? g_PendantSettings.zProbe : g_PendantSettings.toolProbe;
+	const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
 	if (((probeType != 0 && probeType != 3) || zProbeThickness >= 0) &&
 		settings.seek1.travel > 0 && settings.seek1.feed &&
 		settings.retract1.travel > 0 && settings.retract1.feed)
@@ -892,12 +874,12 @@ function probeReportCallbackAlt(success, report)
 // Handles a successful probe job
 function HandleProbeJobComplete(probeType, probeZ)
 {
-	var showZ = false;
+	let showZ = false;
 	if (probeType == 0 && g_PendantSettings.zProbe.useProbeResult)
 	{
 		// z-probe
-		var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
-		var gcode = "G10 G21 P0 L2 Z" + (probeZ - zProbeThickness).toFixed(3);
+		const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+		const gcode = "G10 G21 P0 L2 Z" + (probeZ - zProbeThickness).toFixed(3);
 		sendGcode(gcode);
 		showZ = true;
 	}
@@ -910,9 +892,9 @@ function HandleProbeJobComplete(probeType, probeZ)
 	else if (probeType == 2)
 	{
 		// new tool - adjust work Z
-		var delta = probeZ - g_TloRefZ;
+		const delta = probeZ - g_TloRefZ;
 		g_TloRefZ = probeZ;
-		var gcode = "G10 G21 P0 L2 Z" + (laststatus.machine.position.offset.z + delta).toFixed(3);
+		const gcode = "G10 G21 P0 L2 Z" + (laststatus.machine.position.offset.z + delta).toFixed(3);
 		sendGcode(gcode);
 		showZ = true;
 		if (window.LastWcs != undefined && typeof(window.LastWcs.Z) == "number")
@@ -922,12 +904,12 @@ function HandleProbeJobComplete(probeType, probeZ)
 	}
 	else if (probeType == 3)
 	{
-		var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+		const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
 		probeZ = (probeZ - zProbeThickness - laststatus.machine.position.offset.z).toFixed(3);
 		showZ = true;
 	}
 
-	var text = [];
+	let text = [];
 	if (showZ)
 	{
 		text.push("^ Z = " + probeZ + " mm");
@@ -952,7 +934,7 @@ function HandleProbeCommand(command)
 {
 	if (command.startsWith("ENTER"))
 	{
-		var probeType = Number(command[5]);
+		const probeType = Number(command[5]);
 		g_ProbeZDownFeed = Math.min(Math.max((probeType == 1 || probeType == 2) ? g_PendantSettings.toolProbe.downSpeed : g_PendantSettings.zProbe.downSpeed, 10), 100);
 		if (probeType == 0 && g_PendantSettings.zProbe.style == "default")
 		{
@@ -1004,10 +986,10 @@ function HandleProbeCommand(command)
 		{
 			return;
 		}
-		var gcode;
+		let gcode;
 		if (g_PendantSettings.safeLimits)
 		{
-			var limits = GetSafeLimits('Z');
+			const limits = GetSafeLimits('Z');
 			if (laststatus.machine.position.work.z + laststatus.machine.position.offset.z < limits.max)
 			{
 				gcode = "$J=G53 G21 G90 Z" + limits.max.toFixed(3) + " F" + grblParams.$112;
@@ -1030,11 +1012,11 @@ function HandleProbeCommand(command)
 			// not idle or the probe is touching. can't go any lower
 			return;
 		}
-		var feed = grblParams.$112 * g_ProbeZDownFeed / 100;
-		var gcode;
+		const feed = grblParams.$112 * g_ProbeZDownFeed / 100;
+		let gcode;
 		if (g_PendantSettings.safeLimits)
 		{
-			var limits = GetSafeLimits('Z');
+			const limits = GetSafeLimits('Z');
 			if (laststatus.machine.position.work.z + laststatus.machine.position.offset.z > limits.min)
 			{
 				if (SAFE_PROBE_JOG)
@@ -1088,12 +1070,12 @@ function HandleProbeCommand(command)
 	}
 	else if (command.startsWith("START"))
 	{
-		var probeType = Number(command[5]);
+		const probeType = Number(command[5]);
 		if (probeType == 0 && g_PendantSettings.zProbe.style == "default")
 		{
 			if (Metro.dialog.isOpen('#xyzProbeWindow'))
 			{
-				var probeReportCallbackOld = window.probeReportCallback; // temporarily replace the callback for the next runProbeNew
+				const probeReportCallbackOld = window.probeReportCallback; // temporarily replace the callback for the next runProbeNew
 				window.probeReportCallback = probeReportCallbackAlt;
 				runProbeNew();
 				window.probeReportCallback = probeReportCallbackOld;
@@ -1104,13 +1086,15 @@ function HandleProbeCommand(command)
 		else if (laststatus.comms.runStatus == "Idle")
 		{
 			// initiate seek 1
-			var settings = (probeType == 0 || probeType == 3) ? g_PendantSettings.zProbe : g_PendantSettings.toolProbe;
-			var feed = Math.max(Math.min(settings.seek1.feed, grblParams.$112), 10);
-			var gcode = "G38.3 G21 G91 Z-" + settings.seek1.travel.toFixed(3) + " F" + feed.toFixed(0);
+			const settings = (probeType == 0 || probeType == 3) ? g_PendantSettings.zProbe : g_PendantSettings.toolProbe;
+			const feed = Math.max(Math.min(settings.seek1.feed, grblParams.$112), 10);
 			socket.off('prbResult');
-			sendGcode(gcode);
+			{
+				const gcode = "G38.3 G21 G91 Z-" + settings.seek1.travel.toFixed(3) + " F" + feed.toFixed(0);
+				sendGcode(gcode);
+			}
 
-			var pass = 1;
+			let pass = 1;
 			socket.on('prbResult', function(probe)
 			{
 				if (probe.state == 0)
@@ -1129,15 +1113,15 @@ function HandleProbeCommand(command)
 				{
 					// retract 1
 					pass = 2;
-					var gcode = "G4 P0.4"; // wait a bit
+					let gcode = "G4 P0.4"; // wait a bit
 					if (probeType == 0 && g_PendantSettings.zProbe.style == "single" && !g_PendantSettings.zProbe.useProbeResult)
 					{
-						var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+						const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
 						gcode += "\nG10 G21 P0 L20 Z" + Number(zProbeThickness).toFixed(3);
 					}
-					var maxZ = GetSafeLimits('Z').max;
-					var travel = settings.retract1.travel;
-					var feed = Math.max(Math.min(settings.retract1.feed, grblParams.$112), 10);
+					const maxZ = GetSafeLimits('Z').max;
+					let travel = settings.retract1.travel;
+					let feed = Math.max(Math.min(settings.retract1.feed, grblParams.$112), 10);
 					if (settings.style == "single" && g_PendantSettings.safeLimits && travel > maxZ - probe.z)
 					{
 						if (probe.z < maxZ)
@@ -1170,15 +1154,15 @@ function HandleProbeCommand(command)
 				{
 					// retract 2
 					pass = 3;
-					var gcode = "G4 P0.4"; // wait a bit
+					let gcode = "G4 P0.4"; // wait a bit
 					if (probeType == 0 && !g_PendantSettings.zProbe.useProbeResult)
 					{
-						var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+						const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
 						gcode += "\nG10 G21 P0 L20 Z" + Number(zProbeThickness).toFixed(3);
 					}
-					var maxZ = GetSafeLimits('Z').max;
-					var travel = settings.retract2.travel;
-					var feed = Math.max(Math.min(settings.retract2.feed, grblParams.$112), 10);
+					const maxZ = GetSafeLimits('Z').max;
+					let travel = settings.retract2.travel;
+					let feed = Math.max(Math.min(settings.retract2.feed, grblParams.$112), 10);
 					if (g_PendantSettings.safeLimits && travel > maxZ - probe.z)
 					{
 						if (probe.z < maxZ)
@@ -1203,11 +1187,11 @@ function HandleProbeCommand(command)
 	else if (command == "GOTOSENSOR")
 	{
 		// go to tool probe
-		var feedZ = grblParams.$112;
-		var feedXY = grblParams.$110;
-		var gcode = "$J=G53 G21 G90 Z" + g_PendantSettings.toolProbe.location.Z.toFixed(3) + " F" + feedZ;
-		var probeX = g_PendantSettings.toolProbe.location.X;
-		var probeY = g_PendantSettings.toolProbe.location.Y;
+		const feedZ = grblParams.$112;
+		const feedXY = grblParams.$110;
+		let gcode = "$J=G53 G21 G90 Z" + g_PendantSettings.toolProbe.location.Z.toFixed(3) + " F" + feedZ;
+		let probeX = g_PendantSettings.toolProbe.location.X;
+		let probeY = g_PendantSettings.toolProbe.location.Y;
 		if (g_PendantSettings.toolProbe.randomXY > 0)
 		{
 			probeX += g_PendantSettings.toolProbe.randomXY * (Math.random() * 2 - 1);
@@ -1239,7 +1223,7 @@ function FeedSpeedRateUpdate()
 	}
 	else if (g_TargetFeedRate != undefined)
 	{
-		var delta = g_TargetFeedRate - laststatus.machine.overrides.feedOverride;
+		const delta = g_TargetFeedRate - laststatus.machine.overrides.feedOverride;
 		if (delta != 0)
 		{
 			if (delta >= 10)
@@ -1272,7 +1256,7 @@ function FeedSpeedRateUpdate()
 	}
 	else if (g_TargetSpeedRate != undefined)
 	{
-		var delta = g_TargetSpeedRate - laststatus.machine.overrides.spindleOverride;
+		const delta = g_TargetSpeedRate - laststatus.machine.overrides.spindleOverride;
 		if (delta != 0)
 		{
 			if (delta >= 10)
@@ -1334,7 +1318,7 @@ function PendantComHandler(data)
 	if (data.startsWith("CALIBRATION:"))
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("#CALIBRATION#"); }
-		var cal = data.substring(12).split(',').map((x) => Number(x));
+		const cal = data.substring(12).split(',').map((x) => Number(x));
 
 		g_PendantRomSettings.calibrationX[0] = cal[0];
 		g_PendantRomSettings.calibrationX[1] = cal[1];
@@ -1371,7 +1355,7 @@ function PendantComHandler(data)
 	if (data.startsWith("DIALOG:"))
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("#DIALOG#"); }
-		var dlg = data.substring(7).split(',').map((x) => Number(x));
+		const dlg = data.substring(7).split(',').map((x) => Number(x));
 		if (dlg[0] == g_DialogId)
 		{
 			g_DialogId = 0;
@@ -1390,7 +1374,7 @@ function PendantComHandler(data)
 	// joystick position for calibration
 	if (data.startsWith("RAWJOY:"))
 	{
-		var xy = data.substring(7).split(',').map((x) => Number(x));
+		const xy = data.substring(7).split(',').map((x) => Number(x));
 		if ($('#PendantSwapXY').prop('checked'))
 		{
 			g_RawJoyX = xy[1];
@@ -1498,14 +1482,14 @@ function PendantComHandler(data)
 	if (data.startsWith("FEED:"))
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("#FEED#"); }
-		var val = Number(data.substring(5)) * WHEEL_OVERRIDE_STEP;
+		let val = Number(data.substring(5)) * WHEEL_OVERRIDE_STEP;
 		if (val == 0)
 		{
 			g_TargetFeedRate = 100;
 		}
 		else
 		{
-			var current = g_TargetFeedRate != undefined ? g_TargetFeedRate : laststatus.machine.overrides.feedOverride;
+			const current = g_TargetFeedRate != undefined ? g_TargetFeedRate : laststatus.machine.overrides.feedOverride;
 			if (val > 0)
 			{
 				val = Math.ceil((val + current) / WHEEL_OVERRIDE_STEP) * WHEEL_OVERRIDE_STEP;
@@ -1528,14 +1512,14 @@ function PendantComHandler(data)
 	if (data.startsWith("SPEED:"))
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("#SPEED#"); }
-		var val = Number(data.substring(6)) * WHEEL_OVERRIDE_STEP;
+		let val = Number(data.substring(6)) * WHEEL_OVERRIDE_STEP;
 		if (val == 0)
 		{
 			g_TargetSpeedRate = 100;
 		}
 		else
 		{
-			var current = g_TargetSpeedRate != undefined ? g_TargetSpeedRate : laststatus.machine.overrides.spindleOverride;
+			const current = g_TargetSpeedRate != undefined ? g_TargetSpeedRate : laststatus.machine.overrides.spindleOverride;
 			if (val > 0)
 			{
 				val = Math.ceil((val + current) / WHEEL_OVERRIDE_STEP) * WHEEL_OVERRIDE_STEP;
@@ -1563,7 +1547,7 @@ function PendantComHandler(data)
 
 	if (data.startsWith("RUNMACRO:"))
 	{
-		var idx = Number(data.substring(9));
+		const idx = Number(data.substring(9));
 		if (COM_LOG_LEVEL >= 1) { console.log("#RUNMACRO#", idx); }
 		if (idx >= 1 && idx <= 7)
 		{
@@ -1585,7 +1569,7 @@ function SendPortMsg()
 		return;
 	}
 
-	var text = g_SerialQueue[0];
+	const text = g_SerialQueue[0];
 	g_SerialQueue.splice(0, 1);
 	g_PendantPort.write(text);
 	g_bSerialPending = true;
@@ -1624,7 +1608,7 @@ function WritePort(text)
 // Executes a Groove Control macro by name
 function ExecuteMacro(macroName)
 {
-	for (var i = 0; i < buttonsarray.length; i++)
+	for (let i = 0; i < buttonsarray.length; i++)
 	{
 		if (buttonsarray[i].title == macroName)
 		{
@@ -1647,8 +1631,8 @@ function TryComHandler(data)
 {
 	if (data.startsWith("DANT:"))
 	{
-		var html = EscapeHtml(g_CurrentTryPort.path);
-		var ver = data.substring(5);
+		const html = EscapeHtml(g_CurrentTryPort.path);
+		const ver = data.substring(5);
 		if (ver != PENDANT_VERSION)
 		{
 			printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>Found pendant on port " + html + ", but it is version " + ver + " instead of " + PENDANT_VERSION + "</span>")
@@ -1695,7 +1679,7 @@ function TryComHandler(data)
 
 function ClosePort(port)
 {
-	var timeout;
+	let timeout;
 	function closePortInternal()
 	{
 		if (timeout != undefined)
@@ -1749,7 +1733,7 @@ function TryNextPort()
 	}
 	else
 	{
-		var path = g_ComPorts[0];
+		const path = g_ComPorts[0];
 		g_ComPorts.splice(0, 1);
 
 		g_CurrentTryPort = new SerialPort({path: path, baudRate: PENDANT_BAUD_RATE});
@@ -1793,7 +1777,7 @@ window.ConnectPendant = function()
 		SerialPort.list().then(function(ports)
 			{
 				g_ComPorts = ports.map((x) => x.path);
-				var lastPort = localStorage.getItem('PendantPort');
+				const lastPort = localStorage.getItem('PendantPort');
 				if (lastPort)
 				{
 					// sort so the lastPort is first in the list
@@ -1849,7 +1833,7 @@ var g_CalibrationStage;
 // Returns the calibration settings from the dialog for a specified axis (either 'X' or 'Y')
 function ParseJoystickSettings(axis)
 {
-	var flags = 0;
+	let flags = 0;
 
 	if ($('#PendantSwapXY').prop('checked'))
 	{
@@ -1860,14 +1844,14 @@ function ParseJoystickSettings(axis)
 		flags += 1;
 	}
 
-	var min = $('#PendantJoyMin' + axis).val();
+	let min = $('#PendantJoyMin' + axis).val();
 	min = Math.min(Math.max(min, 0), JOYSTICK_RANGE-1);
 
-	var max = $('#PendantJoyMax' + axis).val();
+	let max = $('#PendantJoyMax' + axis).val();
 	max = Math.min(Math.max(max, min), JOYSTICK_RANGE-1);
 
-	var centerMin = $('#PendantJoyCenterMin' + axis).val();
-	var centerMax = $('#PendantJoyCenterMax' + axis).val();
+	let centerMin = $('#PendantJoyCenterMin' + axis).val();
+	let centerMax = $('#PendantJoyCenterMax' + axis).val();
 	centerMin = Math.min(Math.max(centerMin, min), max);
 	centerMax = Math.min(Math.max(centerMax, centerMin), max);
 
@@ -1925,30 +1909,30 @@ function StartJoystick()
 	const Scale = 100;
 	const MarkerSize = 5;
 
-	var calibrateCtx = document.getElementById('PendantCalCanvas').getContext("2d");
+	let calibrateCtx = document.getElementById('PendantCalCanvas').getContext("2d");
 	calibrateCtx.lineWidth = 2;
 	calibrateCtx.strokeStyle = "#000000";
 	calibrateCtx.beginPath();
 	calibrateCtx.rect(centerX - Scale - MarkerSize, centerY - Scale - MarkerSize, (Scale+MarkerSize)*2 + 2, (Scale+MarkerSize)*2 + 2);
 	calibrateCtx.stroke();
 
-	var calibrateCoords = document.getElementById('PendantCalCoords');
+	let calibrateCoords = document.getElementById('PendantCalCoords');
 	calibrateCoords.innerHTML = "X: " + JOYSTICK_HALF + ", Y: " + JOYSTICK_HALF;
 
 	g_CalibrationTimer = setInterval(function()
 	{
 		calibrateCtx.clearRect(centerX - Scale - MarkerSize + 1, centerY - Scale - MarkerSize + 1, (Scale+MarkerSize)*2, (Scale+MarkerSize)*2);
 
-		var setX = g_CalibrationStage != undefined ? g_JoyCalX : g_JoySetX;
-		var setY = g_CalibrationStage != undefined ? g_JoyCalY : g_JoySetY;
+		const setX = g_CalibrationStage != undefined ? g_JoyCalX : g_JoySetX;
+		const setY = g_CalibrationStage != undefined ? g_JoyCalY : g_JoySetY;
 
 		calibrateCtx.lineWidth = 1;
 		if (setX[1] <= setX[4])
 		{
-			var x1 = centerX + ((setX[1]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
-			var x2 = centerX + ((setX[4]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
-			var y1 = centerY - ((setY[1]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
-			var y2 = centerY - ((setY[4]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const x1 = centerX + ((setX[1]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const x2 = centerX + ((setX[4]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y1 = centerY - ((setY[1]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y2 = centerY - ((setY[4]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
 			calibrateCtx.beginPath();
 			calibrateCtx.strokeStyle = "#00BF00";
 			calibrateCtx.rect(x1, y1, x2-x1, y2-y1);
@@ -1957,10 +1941,10 @@ function StartJoystick()
 
 		if (setX[2] <= setX[3])
 		{
-			var x1 = centerX + ((setX[2]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
-			var x2 = centerX + ((setX[3]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
-			var y1 = centerY - ((setY[2]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
-			var y2 = centerY - ((setY[3]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const x1 = centerX + ((setX[2]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const x2 = centerX + ((setX[3]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y1 = centerY - ((setY[2]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y2 = centerY - ((setY[3]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
 
 			calibrateCtx.beginPath();
 			calibrateCtx.strokeStyle = "#BF0000";
@@ -1971,8 +1955,8 @@ function StartJoystick()
 		if (g_RawJoyX != undefined && g_RawJoyY != undefined)
 		{
 			calibrateCoords.innerHTML = "X: " + g_RawJoyX + ", Y: " + g_RawJoyY;
-			var x = centerX + ((g_RawJoyX-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
-			var y = centerY - ((g_RawJoyY-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const x = centerX + ((g_RawJoyX-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y = centerY - ((g_RawJoyY-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
 			calibrateCtx.lineWidth = 2;
 			calibrateCtx.beginPath();
 			calibrateCtx.strokeStyle = "#000000";
@@ -2063,8 +2047,8 @@ function SetCalibrationStage(stage)
 		g_JoySetX = g_JoyCalX;
 		$('#PendantJoyMinX').val(g_JoyCalX[1]);
 		$('#PendantJoyMaxX').val(g_JoyCalX[4]);
-		var centerMin = Math.floor((g_JoyCalX[1]*1 + g_JoyCalX[2]*9) / 10);
-		var centerMax = Math.ceil((g_JoyCalX[4]*1 + g_JoyCalX[3]*9) / 10);
+		let centerMin = Math.floor((g_JoyCalX[1]*1 + g_JoyCalX[2]*9) / 10);
+		let centerMax = Math.ceil((g_JoyCalX[4]*1 + g_JoyCalX[3]*9) / 10);
 		g_JoySetX[2] = centerMin;
 		g_JoySetX[3] = centerMax;
 		$('#PendantJoyCenterMinX').val(centerMin);
@@ -2073,8 +2057,8 @@ function SetCalibrationStage(stage)
 		g_JoySetY = g_JoyCalY;
 		$('#PendantJoyMinY').val(g_JoyCalY[1]);
 		$('#PendantJoyMaxY').val(g_JoyCalY[4]);
-		var centerMin = Math.floor((g_JoyCalY[1]*1 + g_JoyCalY[2]*9) / 10);
-		var centerMax = Math.ceil((g_JoyCalY[4]*1 + g_JoyCalY[3]*9) / 10);
+		centerMin = Math.floor((g_JoyCalY[1]*1 + g_JoyCalY[2]*9) / 10);
+		centerMax = Math.ceil((g_JoyCalY[4]*1 + g_JoyCalY[3]*9) / 10);
 		g_JoySetY[2] = centerMin;
 		g_JoySetY[3] = centerMax;
 		$('#PendantJoyCenterMinY').val(centerMin);
@@ -2619,12 +2603,12 @@ The calibration process uses a conservative estimate. If your joystick is more a
 // Selects a tab in the settings. Shows/hides the necessary elements
 window.SelectSettingsTab = function(index)
 {
-	var tabMain = (index == 'main');
-	var tabLimits = (index == 'limits');
-	var tabZProbe = (index == 'zprobe');
-	var tabToolProbe = (index == 'toolprobe');
-	var tabMacros = (index == 'macros');
-	var tabCalibrate = (index == 'calibrate');
+	const tabMain = (index == 'main');
+	const tabLimits = (index == 'limits');
+	const tabZProbe = (index == 'zprobe');
+	const tabToolProbe = (index == 'toolprobe');
+	const tabMacros = (index == 'macros');
+	const tabCalibrate = (index == 'calibrate');
 	if (index != g_SettingsTabIndex)
 	{
 		if (tabCalibrate && g_PendantPort == undefined)
@@ -2635,27 +2619,27 @@ window.SelectSettingsTab = function(index)
 	}
 	$('#PendantTabMainContent').toggle(tabMain);
 
-	var displayUnits = $('#PendantDisplayUnits').val();
+	const displayUnits = $('#PendantDisplayUnits').val();
 	$('#PendantStepsMm').toggle(displayUnits != "inches");
 	$('#PendantStepsIn').toggle(displayUnits == "inches");
 
-	var show4axis = $('#PendantShow4Axis').prop('checked');
+	const show4axis = $('#PendantShow4Axis').prop('checked');
 	$('#PendantStepsDeg').toggle(show4axis);
 
 	$('#PendantTabLimitsContent').toggle(tabLimits);
-	var safeLimits = $('#PendantSafeLimits').val();
+	const safeLimits = $('#PendantSafeLimits').val();
 	$('#PendantMinX,#PendantMaxX,#PendantMinY,#PendantMaxY,#PendantMinZ,#PendantMaxZ,#PendantMinA,#PendantMaxA').prop('disabled', safeLimits != 'custom');
 	$('#PendantMinMaxA').toggle(show4axis);
 	$('#PendantResetSafeLimits').prop('disabled', safeLimits != 'custom' || !laststatus || laststatus.comms.connectionStatus < 2);
 
 	$('#PendantTabZProbeContent').toggle(tabZProbe);
-	var zStyle = $('#PendantZStyle').val();
+	const zStyle = $('#PendantZStyle').val();
 	$('.pendant-z-single').toggle(zStyle != "default");
 	$('.pendant-z-dual').toggle(zStyle == "dual");
 
 	$('#PendantTabToolProbeContent').toggle(tabToolProbe);
 
-	var toolStyle = $('#PendantToolStyle').val();
+	const toolStyle = $('#PendantToolStyle').val();
 	$('.pendant-tool-single').toggle(toolStyle != "disable");
 	$('.pendant-tool-dual').toggle(toolStyle == "dual");
 
@@ -2695,7 +2679,7 @@ window.ResetSafeLimits = function()
 {
 	if (laststatus.comms.connectionStatus != 0)
 	{
-		var limits = GetGrblSafeLimits('X');
+		let limits = GetGrblSafeLimits('X');
 		$('#PendantMinX').val(limits.min);
 		$('#PendantMaxX').val(limits.max);
 		limits = GetGrblSafeLimits('Y');
@@ -2751,11 +2735,11 @@ function ReadSettingsFromDialog(updateRomSettings)
 	g_PendantSettings.toolProbe.retract2 = {travel: Number($('#PendantToolRetract2T').val()), feed: Number($('#PendantToolRetract2F').val())};
 
 	// macros
-	for (var idx = 1; idx <= 7; idx++)
+	for (let idx = 1; idx <= 7; idx++)
 	{
-		var name = $('#PendantMacroText' + idx).val();
-		var label = $('#PendantMacroLabel' + idx).val();
-		var hold = $('#PendantMacroHold' + idx).prop('checked') == true;
+		const name = $('#PendantMacroText' + idx).val();
+		const label = $('#PendantMacroLabel' + idx).val();
+		const hold = $('#PendantMacroHold' + idx).prop('checked') == true;
 		g_PendantSettings["macro" + idx] = {name: name, label: label, hold: hold};
 	}
 
@@ -2786,7 +2770,7 @@ function UpdateSettingsControls(settings, romSettings)
 	$('#PendantAutoConnect').prop('checked', settings.autoConnect);
 	UpdateSelectControl('#PendantDisplayUnits', settings.displayUnits);
 
-	var steps = undefined;
+	let steps = undefined;
 	settings.wheelStepsMm.forEach(s => { steps = steps ? (steps + ", " + s.toFixed(2)) : s.toFixed(2); });
 	$('#PendantWheelStepsMm').val(steps);
 
@@ -2800,7 +2784,7 @@ function UpdateSettingsControls(settings, romSettings)
 
 	UpdateSelectControl('#PendantSafeLimits', settings.safeLimits);
 
-	var limits = GetSettingsSafeLimits(settings, 'X');
+	let limits = GetSettingsSafeLimits(settings, 'X');
 	$('#PendantMinX').val(limits.min);
 	$('#PendantMaxX').val(limits.max);
 
@@ -2865,10 +2849,10 @@ function UpdateSettingsControls(settings, romSettings)
 	$('#PendantToolRetract2T').val(settings.toolProbe.retract2.travel);
 	$('#PendantToolRetract2F').val(settings.toolProbe.retract2.feed);
 
-	var autoComplete = [];
-	for (var i = 0; i < buttonsarray.length; i++)
+	let autoComplete = [];
+	for (let i = 0; i < buttonsarray.length; i++)
 	{
-		var button = buttonsarray[i];
+		const button = buttonsarray[i];
 		if (button.codetype == "gcode" || !button.jsrunonstartup)
 		{
 			autoComplete.push(button.title);
@@ -2876,9 +2860,9 @@ function UpdateSettingsControls(settings, romSettings)
 	}
 
 	// macros
-	for (var idx = 1; idx <= 7; idx++)
+	for (let idx = 1; idx <= 7; idx++)
 	{
-		var macro = settings["macro" + idx];
+		const macro = settings["macro" + idx];
 		$('#PendantMacroText' + idx).val(macro.name);
 		$('#PendantMacroLabel' + idx).val(macro.label);
 		$('#PendantMacroHold' + idx).prop('checked', macro.hold);
@@ -2959,7 +2943,7 @@ window.EditPendantSettings = function()
 
 ///////////////////////////////////////////////////////////////////////////////
 
-var pendantButton = `
+const pendantButton = `
 <div class="group">
   <div>
     <button id="pendant" class="ribbon-button dropdown-toggle">
@@ -2993,7 +2977,7 @@ function CleanupOldVersion()
 // Recursively merge stored settings into current if the name and type match
 function MergeSettingsRec(current, stored)
 {
-	for (var prop in stored)
+	for (let prop in stored)
 	{
 		if (prop in current && typeof(stored[prop]) == typeof(current[prop]) && Array.isArray(stored[prop]) == Array.isArray(current[prop]))
 		{
@@ -3024,7 +3008,7 @@ function InitializePendantPlugin()
 	// read settings
 	if (localStorage.getItem('PendantSettings'))
 	{
-		var settings = JSON.parse(localStorage.getItem('PendantSettings'));
+		const settings = JSON.parse(localStorage.getItem('PendantSettings'));
 		if (settings)
 		{
 			MergeSettingsRec(g_PendantSettings, settings);
