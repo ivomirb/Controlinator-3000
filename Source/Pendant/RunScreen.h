@@ -51,7 +51,7 @@ void RunScreen::Draw( void )
 	const bool bDrawX = bDrawAll || pDrawState->x != g_WorkX;
 	const bool bDrawY = bDrawAll || pDrawState->y != g_WorkY;
 	const bool bDrawZ = bDrawAll || pDrawState->z != g_WorkZ;
-	const bool bDrawA = bDrawAll || pDrawState->a != g_WorkA;
+	const bool bDrawA = g_bShow4Axis && (bDrawAll || pDrawState->a != g_WorkA);
 	bool bDrawFS = bDrawAll || pDrawState->f != g_FeedOverride || pDrawState->_override != m_Override;
 	bDrawFS = bDrawFS || pDrawState->s != g_SpeedOverride || pDrawState->_override != m_Override;
 	bDrawFS = bDrawFS || (m_Override != 0 && (pDrawState->rf != g_RealFeed || pDrawState->rs != g_RealSpeed));
