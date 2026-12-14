@@ -1,5 +1,5 @@
-#define PENDANT_VERSION "1.5" // must match Pendant.js
-#define PENDANT_BAUD_RATE 38400 // must match Pendant.js
+#define PENDANT_VERSION "2.0" // must match Pendant.js
+#define PENDANT_BAUD_RATE 115200 // must match Pendant.js
 
 #include "Config.h"
 
@@ -11,9 +11,9 @@ const uint8_t g_Font[] U8X8_PROGMEM =
 char g_TextBuf[20];
 
 #include "SpecialStrings.h"
+#include "Input.h"
 #include "RomSettings.h"
 #include "Graphics.h"
-#include "Input.h"
 #include "MachineStatus.h"
 
 const unsigned long PING_TIME = 10000; // 10 seconds of no PONG will disconnect (could be shorter, but I noticed that when VSCode starts up, the COM traffic stalls for a few seconds)
@@ -38,10 +38,11 @@ unsigned long g_LastBusyTime;
 bool g_bCanShowStop;
 
 // coordinate systems
-float g_WorkX, g_WorkY, g_WorkZ;
-float g_OffsetX, g_OffsetY, g_OffsetZ; // machine = work + offset
+float g_WorkX, g_WorkY, g_WorkZ, g_WorkA;
+float g_OffsetX, g_OffsetY, g_OffsetZ, g_OffsetA; // machine = work + offset
 bool g_bWorkSpace = true;
 bool g_bShowInches = true;
+bool g_bShow4Axis = false;
 bool g_bJobRunning = false;
 bool g_bRecentlyHomed = false;
 bool g_bProbeContact = true;
@@ -70,20 +71,14 @@ BaseScreen *BaseScreen::s_pCurrentScreen;
 #include "_ScreenClasses.h"
 
 AlarmScreen g_AlarmScreen;
-#ifndef DISABLE_CALIBRATION_SCREEN
 CalibrationScreen g_CalibrationScreen;
-#endif
 DialogScreen g_DialogScreen;
 JogScreen g_JogScreen;
-#ifndef DISABLE_MACRO_SCREEN
 MacroScreen g_MacroScreen;
-#endif
 MainScreen g_MainScreen;
 ProbeMenuScreen g_ProbeMenuScreen;
 RunScreen g_RunScreen;
-#ifndef DISABLE_WELCOME_SCREEN
 WelcomeScreen g_WelcomeScreen;
-#endif
 ZProbeScreen g_ZProbeScreen;
 
 // This is outside of _BaseScreen.h because it needs access to the other screens
@@ -93,9 +88,7 @@ void BaseScreen::CloseScreen( void )
 	{
 		if (!g_bConnected || g_MachineStatus == STATUS_DISCONNECTED)
 		{
-#ifndef DISABLE_WELCOME_SCREEN
 			g_WelcomeScreen.Activate(g_CurrentTime);
-#endif
 		}
 		else if (g_MachineStatus == STATUS_ALARM)
 		{
@@ -171,13 +164,17 @@ const char *ProcessSerial( void )
 }
 
 // Parses the STATUS: string from the PC
-// string format: <status>|workX,workY,workZ|feed%,rpm%,realFeed,realRpm
+// string format: <status>|workX,workY,workZ[,workA]|feed%,rpm%,realFeed,realRpm
 void ParseStatus( const char *status )
 {
 	g_MachineStatus = (MachineStatus)atol(status); status = strchr(status, '|') + 1;
 	g_WorkX = atof(status); status = strchr(status, ',') + 1;
 	g_WorkY = atof(status); status = strchr(status, ',') + 1;
-	g_WorkZ = atof(status); status = strchr(status, '|') + 1;
+	g_WorkZ = atof(status);
+	const char *next1 = strchr(status, ',');
+	const char *next2 = strchr(status, '|');
+	g_WorkA = (next1 < next2) ? atof(next1 + 1) : 0;
+	status = next2 + 1;
 	g_FeedOverride = atoi(status); status = strchr(status, ',') + 1;
 	g_SpeedOverride = atoi(status); status = strchr(status, ',') + 1;
 	g_RealFeed = atoi(status); status = strchr(status, ',') + 1;
@@ -202,6 +199,8 @@ void ParseStatus2( const char *status )
 	g_OffsetX = atof(status); status = strchr(status, ',') + 1;
 	g_OffsetY = atof(status); status = strchr(status, ',') + 1;
 	g_OffsetZ = atof(status);
+	const char *next = strchr(status, ',');
+	g_OffsetA = next ? atof(next + 1) : 0;
 }
 
 // Parses the UNITS: string from the PC
@@ -211,6 +210,22 @@ void ParseUnits( const char *units )
 	g_bShowInches = *units == 'I';
 	units = strchr(units, '|');
 	g_JogScreen.ParseJogSteps(units);
+}
+
+// Parses the ANGLES: string from the PC
+// string format: <3/4>|<angle1>|<angle2>| ... up to 5 angle values
+void ParseAngles( const char *angles )
+{
+	g_bShow4Axis = angles[0] == '4';
+	if (g_bShow4Axis)
+	{
+		angles = strchr(angles, '|');
+		g_JogScreen.ParseAngleSteps(angles);
+	}
+	else
+	{
+		g_JogScreen.ParseAngleSteps("");
+	}
 }
 
 // Handles the PEN handshake prompt from the PC. responds with DENT:<version> and the current ROM settings
@@ -227,12 +242,12 @@ void HandleSettings( void )
 	Serial.print(ROMSTR("NAME:"));
 	Serial.println(g_RomSettings.pendantName);
 	Serial.print(ROMSTR("CALIBRATION:"));
-	for (uint8_t i = 0; i < 7; i++)
+	for (uint8_t i = 0; i < 9; i++)
 	{
 		Serial.print(g_RomSettings.calibration[i]);
 		Serial.print(g_StrComma);
 	}
-	Serial.println(g_RomSettings.calibration[7]);
+	Serial.println(g_RomSettings.calibration[9]);
 }
 
 // Processes a command from the PC
@@ -286,19 +301,20 @@ void ProcessCommand( const char *command, unsigned long time )
 		ParseUnits(command + 6);
 		return;
 	}
+	if (strncmp(command, "ANGLES:", 7) == 0)
+	{
+		ParseAngles(command + 7);
+		return;
+	}
 	if (strncmp(command, "MACROS:", 7) == 0)
 	{
-#ifndef DISABLE_MACRO_SCREEN
 		g_MacroScreen.ParseMacros(command + 7);
-#endif
 		return;
 	}
 
 	if (strncmp(command, "CAL:", 4) == 0)
 	{
-#ifndef DISABLE_CALIBRATION_SCREEN
 		g_CalibrationScreen.ProcessCommand(command + 4, time);
-#endif
 		return;
 	}
 
@@ -349,8 +365,22 @@ void setup( void )
 	pinMode(4, INPUT);
 	pinMode(5, INPUT);
 #endif
-	Serial.begin(PENDANT_BAUD_RATE);
 	InitializeInput();
+#ifdef ARDUINO_NANO_R4
+	if (TestBit(ReadButtons(), BUTTON_ABORT))
+	{
+		// if the Abort button is pressed during startup, enter an infinite loop and wait for upload.
+		// Otherwise the running software interferes with the upload (probably related to Serial, but not sure)
+		InitializeGraphics();
+		DrawText(0, 0, "READY FOR UPLOAD");
+		u8g2_SendBuffer(&u8g2);
+		while (1)
+		{
+			delay(10);
+		}
+	}
+#endif
+	Serial.begin(PENDANT_BAUD_RATE);
 	InitializeStatusStrings();
 	ReadRomSettings();
 	InitializeGraphics();
@@ -363,13 +393,11 @@ void setup( void )
 		g_bWDTCrash = true;
 		HandleHandshake();
 		char dialogText[60];
-#if !defined(__AVR_ATmega328P__)
 		if (crash == CRASH_BROWNOUT)
 		{
 			strcpy_P(dialogText, PSTR("10001|CRASH DETECTED|Brownout caused|a crash.||,DISMISS"));
 		}
 		else
-#endif
 		{
 			strcpy_P(dialogText, PSTR("10001|CRASH DETECTED|Watchdog detected|a crash.||,DISMISS"));
 		}
@@ -378,12 +406,10 @@ void setup( void )
 	}
 #endif
 
-#ifndef DISABLE_WELCOME_SCREEN
 	if (!g_bWDTCrash)
 	{
 		g_WelcomeScreen.Activate(g_CurrentTime);
 	}
-#endif
 }
 
 int g_Frame = 0;
@@ -451,19 +477,13 @@ void loop( void )
 	}
 	else if (!g_bConnected || g_MachineStatus == STATUS_DISCONNECTED)
 	{
-#ifndef DISABLE_CALIBRATION_SCREEN
 		if (g_CalibrationScreen.IsActive())
 		{
 			bScreenSelected = false;
 		}
 		else
-#endif
 		{
-#ifndef DISABLE_WELCOME_SCREEN
 			g_WelcomeScreen.Activate(time);
-#else
-			g_MainScreen.Activate(time);
-#endif
 		}
 	}
 	else if (g_MachineStatus == STATUS_ALARM)
@@ -506,18 +526,15 @@ void loop( void )
 		}
 	}
 
-#ifndef DISABLE_CALIBRATION_SCREEN
 	if (g_CalibrationScreen.ShouldSendXY())
 	{
 		g_CalibrationScreen.SendXYUpdate(false);
 	}
-#endif
 
 	// update current screen
 	BaseScreen::s_pCurrentScreen->Update(time);
 
 	// draw
-#if U8G2_FULL_BUFFER
 	BaseScreen::ClearScreen();
 	SetDrawColor(1);
 	BaseScreen::s_pCurrentScreen->Draw();
@@ -525,15 +542,6 @@ void loop( void )
 	BaseScreen::UpdateScreen();
 #else
 	u8g2_SendBuffer(&u8g2);
-#endif
-#else
-	u8g2_FirstPage(&u8g2);
-	do
-	{
-		SetDrawColor(1);
-		BaseScreen::s_pCurrentScreen->Draw();
-	}
-	while (u8g2_NextPage(&u8g2));
 #endif
 
 #ifndef EMULATOR

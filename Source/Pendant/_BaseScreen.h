@@ -22,11 +22,9 @@ public:
 
 	static bool IsDrawAll( void ) { return s_DrawState.bDrawAll; }
 
-#if U8G2_FULL_BUFFER
 	static void ClearScreen( void );
 #if PARTIAL_SCREEN_UPDATE
 	static void UpdateScreen( void );
-#endif
 #endif
 
 	static BaseScreen *s_pCurrentScreen;
@@ -35,12 +33,14 @@ protected:
 	static int8_t GetCurrentButton( void );
 
 	// Prints a value to the buffer, using the curren mm/inch setting
-	static void PrintCoord( char *buf, float val );
+	static int8_t PrintCoord( char *buf, float val );
+	static int8_t PrintCoordA( char *buf, float val );
 
 	// Print X/Y/Z to the buffer. Uses the current WCS/MCS and mm/inch settings
-	static void PrintX( char *buf );
-	static void PrintY( char *buf );
-	static void PrintZ( char *buf );
+	static int8_t PrintX( char *buf );
+	static int8_t PrintY( char *buf );
+	static int8_t PrintZ( char *buf );
+	static int8_t PrintA( char *buf );
 
 	// Draws the status line at the top of the screen
 #if DRAW_SCREEN_TITLE
@@ -76,7 +76,7 @@ protected:
 		int8_t jobProgress;
 		bool bDrawAll;
 
-		uint8_t custom[32]; // for use by the current screen, initialized to 0xFF
+		uint8_t custom[40]; // for use by the current screen, initialized to 0xFF
 	};
 #else
 	struct DrawStateBase
@@ -116,7 +116,6 @@ void BaseScreen::Activate( unsigned long time )
 	s_pCurrentScreen = this;
 }
 
-#if U8G2_FULL_BUFFER
 void BaseScreen::ClearScreen( void )
 {
 #if PARTIAL_SCREEN_UPDATE
@@ -145,7 +144,6 @@ void BaseScreen::UpdateScreen( void )
 	s_DrawState.bDrawAll = false;
 }
 #endif
-#endif
 
 int8_t BaseScreen::GetCurrentButton( void )
 {
@@ -162,33 +160,47 @@ int8_t BaseScreen::GetCurrentButton( void )
 	return -1;
 }
 
-void BaseScreen::PrintCoord( char *buf, float val )
+int8_t BaseScreen::PrintCoord( char *buf, float val )
 {
 	if (g_bShowInches)
 	{
+		val /= 25.4f;
 		if (val < 0 && val > -0.0005) val = 0;
-		dtostrf(val / 25.4f, 8, 3, buf);
+		dtostrf(val, 8, 3, buf);
 	}
 	else
 	{
 		if (val < 0 && val > -0.005) val = 0;
 		dtostrf(val, 8, 2, buf);
 	}
+	return (int8_t)Strlen(buf);
 }
 
-void BaseScreen::PrintX( char *buf )
+int8_t BaseScreen::PrintCoordA( char *buf, float val )
 {
-	PrintCoord(buf, g_bWorkSpace ? g_WorkX : (g_WorkX + g_OffsetX));
+	if (val < 0 && val > -0.005) val = 0;
+	dtostrf(val, 8, 2, buf);
+	return (int8_t)Strlen(buf);
 }
 
-void BaseScreen::PrintY( char *buf )
+int8_t BaseScreen::PrintX( char *buf )
 {
-	PrintCoord(buf, g_bWorkSpace ? g_WorkY : (g_WorkY + g_OffsetY));
+	return PrintCoord(buf, g_bWorkSpace ? g_WorkX : (g_WorkX + g_OffsetX));
 }
 
-void BaseScreen::PrintZ( char *buf )
+int8_t BaseScreen::PrintY( char *buf )
 {
-	PrintCoord(buf, g_bWorkSpace ? g_WorkZ : (g_WorkZ + g_OffsetZ));
+	return PrintCoord(buf, g_bWorkSpace ? g_WorkY : (g_WorkY + g_OffsetY));
+}
+
+int8_t BaseScreen::PrintZ( char *buf )
+{
+	return PrintCoord(buf, g_bWorkSpace ? g_WorkZ : (g_WorkZ + g_OffsetZ));
+}
+
+int8_t BaseScreen::PrintA( char *buf )
+{
+	return PrintCoordA(buf, g_bWorkSpace ? g_WorkA : (g_WorkA + g_OffsetA));
 }
 
 #if DRAW_SCREEN_TITLE

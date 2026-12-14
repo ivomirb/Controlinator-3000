@@ -1,4 +1,4 @@
-// OpenBuilds CONTROL Javascript macro for interfacing with the Controlinator 3000 pendant
+// Groove Control Javascript macro for interfacing with the Controlinator 3000 pendant
 // https://github.com/ivomirb/Controlinator-3000
 
 // Normally the Arduino Nano is programmed via the USB cable. This requires the Arduino to reset when a serial connection is initiated.
@@ -14,11 +14,15 @@ const ARDUINO_RESETS_ON_CONNECT = false;
 // The downside is the loss of some responsiveness for the Up and Down buttons.
 const SAFE_PROBE_JOG = true;
 
+// There is a bug in classic Grbl that leaves the controller in a weird state after the probe is touched.
+// The symptoms are: Ctrl+X causes an alarm even though the state is Idle. Next jog goes into Run state. Like it is in motion, but Idle.
+// Because of the bug, if the Z Down stops on contact, the next Z Up uses Run state and can't be stopped with regular jog stop.
+// This flag enables a hack that retracts 0.01mm after an unexpected contact during Z Down.
+// This may not be necessary for GrblHAL
+const SAFE_PROBE_JOG_GRBL = true;
+
 // The step size for changing the feed or speed override. Smaller number allows for more precise control
 const WHEEL_OVERRIDE_STEP = 5; // 5% per click
-
-// This value controls how much travel time to submit to Grbl ahead of time. Longer value makes the jog smoother, but less responsive.
-const WHEEL_JOG_AHEAD_TIME = 600; // up to 600ms of jog time submitted to Grbl
 
 // This value controls how long after you stop turning the wheel the jog will stop. Smaller number will make the stop
 // more responsive and prevent long runaway jog movements. It comes at the expense of lost clicks of the wheel.
@@ -27,11 +31,16 @@ const WHEEL_JOG_AHEAD_TIME = 600; // up to 600ms of jog time submitted to Grbl
 const WHEEL_JOG_STOP_TIME = 500; // 500ms seems like a good value
 
 // These must match Main.h
-const PENDANT_VERSION = "1.5";
-const PENDANT_BAUD_RATE = 38400;
+const PENDANT_VERSION = "2.0";
+const PENDANT_BAUD_RATE = 115200;
+
+// Must match Config.h
+const JOYSTICK_BITS = 14; // or 10
+const JOYSTICK_RANGE = 1 << JOYSTICK_BITS;
+const JOYSTICK_HALF = 1 << (JOYSTICK_BITS-1);
 
 // Must match Input.h
-const JOYSTICK_STEPS = 100;
+const JOYSTICK_STEPS = 1000;
 
 const COM_LOG_LEVEL = 0; // 0 - none, 1 - commands, 2 - everything, 3 - everything+ACK
 
@@ -43,6 +52,11 @@ const {
 } = require('@serialport/parser-readline');
 
 const GROOVE_CONTROL_VERSION = ((typeof APP_NAME == "string") && APP_NAME == "Groove Control") ? APP_VERSION : 0;
+
+if (GROOVE_CONTROL_VERSION < 1001)
+{
+	throw "The pendant requires Groove Control v1.001 or higher";
+}
 
 var g_PendantPort;
 
@@ -65,11 +79,7 @@ var g_PendantRomSettings = GetDefaultRomSettings();
 var g_TloRefZ = undefined; // absolute Z of the tool probe measured with the reference tool
 var g_ProbeZDownFeed = 50; // feed rate for the Z Down button (in % of $112)
 var g_ProbeJog; // -1 - up, 1 - down
-var g_LastProbeZ;
-
-var g_SafeStopPending = 0; // 0 - ignore, 1 - clear on idle, 2 - don't clear on idle
-var g_LastBusyTime = undefined;
-var g_LastUpdateTime = undefined;
+var g_IgnoreAlarm = false;
 
 // This table must match the names and order in MachineStatus.h
 const g_StatusMap =
@@ -81,21 +91,17 @@ const g_StatusMap =
 	"Run": 3,
 	"Check": 4,
 	"Home": 5,
-	"Running": 6,
-	"Resuming": 7,
-	"Door:3": 8,
-	"Door:4": 8, // for some reason Door:3 was changed to Door:4 in grblHAL, and Door:3 is unused
+	"Door:3": 6,
+	"Door:4": 6, // for some reason Door:3 was changed to Door:4 in grblHAL, and Door:3 is unused
 
-	"Idle": 9,
-	"Hold:0": 10,
-	"Hold:1": 11,
-	"Door:0": 12,
-	"Door:1": 13,
-	"Door:2": 14,
-	"Alarm": 15,
-	"Sleep": 16,
-	"Stopped": 17,
-	"Paused": 18,
+	"Idle": 7,
+	"Hold:0": 8,
+	"Hold:1": 9,
+	"Door:0": 10,
+	"Door:1": 11,
+	"Door:2": 12,
+	"Alarm": 13,
+	"Sleep": 14,
 };
 
 // Constructs a container with the default settings
@@ -107,13 +113,15 @@ function GetDefaultSettings()
 		displayUnits: "mm",
 		wheelStepsMm: [1, 0.1, 0.01],
 		wheelStepsIn: [0.1, 0.01, 0.001],
+		wheelStepsDeg: [10, 1, 0.1],
+		axisCount: 3, // 3 or 4
 		pauseSpindle: false,
 		jobChecklist: "Remove Probe|Turn On Spindle",
-		safeLimitsEnabled: true,
-		useSystemLimits: true,
+		safeLimits: 'grbl',
 		safeLimitsX: {min: 0, max: 0},
 		safeLimitsY: {min: 0, max: 0},
 		safeLimitsZ: {min: 0, max: 0},
+		safeLimitsA: {min: 0, max: 0},
 
 		// Z probe
 		zProbe: {
@@ -161,8 +169,8 @@ function GetDefaultRomSettings()
 {
 	return {
 		pendantName: "Controlinator 3000",
-		calibrationX: [0, 1023, 512-64, 512+64],
-		calibrationY: [0, 1023, 512-64, 512+64],
+		calibrationX: [0, 0, JOYSTICK_RANGE*7/16, JOYSTICK_RANGE*9/16, JOYSTICK_RANGE-1],
+		calibrationY: [0, 0, JOYSTICK_RANGE*7/16, JOYSTICK_RANGE*9/16, JOYSTICK_RANGE-1],
 	};
 }
 
@@ -176,36 +184,37 @@ function ClearStatusCache()
 function GenerateStatusString(s)
 {
 	// main status string - STATUS:<grbl status>|workX,workY,workZ|feed%,rpm%,realFeed,realRpm
-	var status;
+	let status;
 	if (s.comms.connectionStatus == 0)
 	{
 		status = g_StatusMap.Disconnected;
 	}
-	else if (s.comms.connectionStatus == 5 && g_ErrorListeners == undefined)
+	else if (s.comms.connectionStatus == 5)
 	{
 		status = g_StatusMap.Alarm;
 	}
 	else
 	{
 		status = g_StatusMap[s.comms.runStatus];
-		if (status == g_StatusMap.Running && (g_JogXYLocation != undefined || g_JogWQueue != undefined || g_ProbeJog != undefined))
-		{
-			status = g_StatusMap.Jog;
-		}
-		else if (status == g_StatusMap.Idle && s.comms.connectionStatus == 3)
+		if (status == g_StatusMap.Idle && s.comms.connectionStatus == 3)
 		{
 			status = g_StatusMap.Run; // HACK: Grbl goes "Idle" during a G4 command, which is wrong. Double-check the connectionStatus
 		}
+	}
+	if (status == g_StatusMap.Alarm && g_IgnoreAlarm)
+	{
+		status = g_StatusMap.Idle;
 	}
 	if (status == undefined)
 	{
 		status = 0;
 	}
 
-	var str = "STATUS:" + status + "|"
+	let str = "STATUS:" + status + "|"
 		+ s.machine.position.work.x.toFixed(3) + ","
 		+ s.machine.position.work.y.toFixed(3) + ","
-		+ s.machine.position.work.z.toFixed(3) + "|"
+		+ s.machine.position.work.z.toFixed(3)
+		+ (g_PendantSettings.axisCount == 4 ? ("," + s.machine.position.work.a.toFixed(3)) : "") + "|"
 		+ (g_TargetFeedRate != undefined ? g_TargetFeedRate : s.machine.overrides.feedOverride.toFixed(0)) + ","
 		+ (g_TargetSpeedRate != undefined ? g_TargetSpeedRate : s.machine.overrides.spindleOverride.toFixed(0)) + ","
 		+ s.machine.overrides.realFeed.toFixed(0) + ","
@@ -220,11 +229,11 @@ function GenerateStatusString(s)
 // Generates a string for the secondary status (values that change less often)
 function GenerateStatus2String(s)
 {
-	var tlo = g_PendantSettings.zProbe.style == "default" ? 0 : 1;
+	let tlo = g_PendantSettings.zProbe.style == "default" ? 0 : 1;
 	if (g_PendantSettings.toolProbe.style != "disable")
 	{
 		tlo += g_TloRefZ == undefined ? 2 : 6;
-		var distance = g_PendantSettings.toolProbe.randomXY > 0 ? g_PendantSettings.toolProbe.randomXY + 1 : 1;
+		const distance = g_PendantSettings.toolProbe.randomXY > 0 ? g_PendantSettings.toolProbe.randomXY + 1 : 1;
 		if (Math.abs(s.machine.position.work.x + s.machine.position.offset.x - g_PendantSettings.toolProbe.location.X) <= distance &&
 				Math.abs(s.machine.position.work.y + s.machine.position.offset.y - g_PendantSettings.toolProbe.location.Y) <= distance)
 		{
@@ -237,7 +246,7 @@ function GenerateStatus2String(s)
 	}
 
 	// secondary status string - STATUS2:[J][H][P]<tlo>offsetX,offsetY,offsetZ
-	var str = "STATUS2:"
+	let str = "STATUS2:"
 		+ (lastJobStartTime ? "J" : "")
 		+ (s.machine.modals.homedRecently ? "H" : "")
 		+ (s.machine.inputs.includes('P') ? "P" : "")
@@ -245,6 +254,10 @@ function GenerateStatus2String(s)
 		+ s.machine.position.offset.x.toFixed(3) + ","
 		+ s.machine.position.offset.y.toFixed(3) + ","
 		+ s.machine.position.offset.z.toFixed(3);
+	if (g_PendantSettings.axisCount == 4)
+	{
+		str += "," + s.machine.position.offset.a.toFixed(3);
+	}
 	return str;
 }
 
@@ -253,7 +266,7 @@ function PushStatus(status)
 {
 	if (g_PendantPort)
 	{
-		var statusStr = GenerateStatusString(status);
+		let statusStr = GenerateStatusString(status);
 		if (g_LastStatusStr != statusStr)
 		{
 			WritePort(statusStr);
@@ -273,23 +286,6 @@ function PushStatus(status)
 function HandleStatus(status)
 {
 	g_StatusCounter++;
-	g_LastUpdateTime = Date.now();
-	if (status.comms.runStatus == "Idle")
-	{
-		// update wheel jog location on every idle
-		if (g_SafeStopPending == 1) { g_SafeStopPending = 0; }
-		g_JogCancelPendingTime = undefined;
-	}
-	else
-	{
-		g_LastBusyTime = Date.now();
-		if (g_SafeStopPending != 0 && status.comms.runStatus == "Hold:0")
-		{
-			socket.emit('stop', {stop: true, jog: false, abort: false});
-			g_SafeStopPending = 0;
-		}
-	}
-
 	// send to pendant
 	PushStatus(status);
 }
@@ -297,30 +293,10 @@ function HandleStatus(status)
 // Handles progress update
 function HandleQueueStatus(data)
 {
-	var left = data[0]
-	var total = data[1]
-	var done = total - left;
+	const left = data[0];
+	const total = data[1];
+	const done = total - left;
 	g_JobProgress = done / total * 100;
-}
-
-// Returns true if the machine was idle for at least 500ms, and the last status update was no more than 300ms ago
-function IsStableIdle()
-{
-	if (g_LastUpdateTime != undefined)
-	{
-		var t = Date.now();
-		return ((g_LastBusyTime == undefined) || (t - g_LastBusyTime >= 500)) && t - g_LastUpdateTime <= 300;
-	}
-	return false;
-}
-
-// Handles the "ok" event from the OpenBuilds-CONTROL software
-function HandleOk(command)
-{
-	if (typeof(command) == 'string' && g_JogXYState != undefined && command.startsWith("$J="))
-	{
-		UpdateJogXY();
-	}
 }
 
 // Handles the job completion event
@@ -340,10 +316,10 @@ function HandleJobComplete(data)
 	if (!data.failed && data.jobStartTime && data.jobEndTime && laststatus.comms.runStatus != "Alarm")
 	{
 		// this is a real job
-		var runTime = data.jobEndTime - data.jobStartTime;
-		var seconds = Math.floor((runTime / 1000) % 60);
-		var minutes = Math.floor((runTime / (1000 * 60)) % 60);
-		var hours = Math.floor((runTime / (1000 * 60 * 60)) % 24);
+		const runTime = data.jobEndTime - data.jobStartTime;
+		let seconds = Math.floor((runTime / 1000) % 60);
+		let minutes = Math.floor((runTime / (1000 * 60)) % 60);
+		let hours = Math.floor((runTime / (1000 * 60 * 60)) % 24);
 
 		hours = (hours < 10) ? "0" + hours : hours;
 		minutes = (minutes < 10) ? "0" + minutes : minutes;
@@ -359,18 +335,6 @@ function HandleJobComplete(data)
 			rButton: ["OK"],
 		});
 		return;
-	}
-
-	if (data.jobCompletedMsg.startsWith("Probe Complete"))
-	{
-		// probing job
-		var probeType = Number(data.jobCompletedMsg[14]);
-		data.jobCompletedMsg = "";
-		if (!data.failed)
-		{
-			HandleProbeJobComplete(probeType, g_LastProbeZ);
-		}
-		g_LastProbeZ = undefined;
 	}
 }
 
@@ -415,13 +379,13 @@ function ShowPendantDialog(dialog)
 	{
 		g_NextDialogId = 1;
 	}
-	var str = "DIALOG:" + g_DialogId + "|";
+	let str = "DIALOG:" + g_DialogId + "|";
 	if (dialog.title != undefined)
 	{
 		str += dialog.title.replaceAll('|', '_').substring(0, 18);
 	}
 	str += "|";
-	for (var line = 0; line < 3; line++)
+	for (let line = 0; line < 3; line++)
 	{
 		if (dialog.text && dialog.text.length > line)
 		{
@@ -449,40 +413,52 @@ function PushSettings(pushRomSettings)
 	// main settings
 	if (g_PendantSettings.displayUnits == "inches")
 	{
-		var str = "UNITS:I";
-		var steps = g_PendantSettings.wheelStepsIn;
-		for (var idx = 0; idx < steps.length; idx++)
+		let str = "UNITS:I";
+		for (const step of g_PendantSettings.wheelStepsIn)
 		{
-			str += "|" + (steps[idx]*1000).toFixed(0);
+			str += "|" + (step*1000).toFixed(0);
 		}
 		WritePort(str);
 	}
 	else
 	{
-		var str = "UNITS:M";
-		var steps = g_PendantSettings.wheelStepsMm;
-		for (var idx = 0; idx < steps.length; idx++)
+		let str = "UNITS:M";
+		for (const step of g_PendantSettings.wheelStepsMm)
 		{
-			str += "|" + (steps[idx]*100).toFixed(0);
+			str += "|" + (step*100).toFixed(0);
 		}
 		WritePort(str);
 	}
 
-	// macros
-	var str = "";
-	var flags = 0;
-	for (var idx = 1; idx <= 7; idx++)
+	if (g_PendantSettings.axisCount == 4)
 	{
-		var macro = g_PendantSettings["macro" + idx];
+		let str = "ANGLES:4";
+		for (const step of g_PendantSettings.wheelStepsDeg)
+		{
+			str += "|" + (step*100).toFixed(0);
+		}
+		WritePort(str);
+	}
+	else
+	{
+		WritePort("ANGLES:3");
+	}
+
+	// macros
+	let str = "";
+	let flags = 0;
+	for (let idx = 1; idx <= 7; idx++)
+	{
+		const macro = g_PendantSettings["macro" + idx];
 		str += "|";
 		if (macro.name != "")
 		{
-			var hold = macro.hold;
+			const hold = macro.hold;
 			if (hold)
 			{
 				flags |= 1 << (idx-1);
 			}
-			var label = macro.label.replaceAll('|', '_');
+			let label = macro.label.replaceAll('|', '_');
 			if (label == "")
 			{
 				label = "MACRO " + idx;
@@ -496,67 +472,25 @@ function PushSettings(pushRomSettings)
 	if (pushRomSettings)
 	{
 		WritePort("NAME:" + g_PendantRomSettings.pendantName.substring(0, 18));
-		WritePort("CALIBRATION:"
-			+ g_PendantRomSettings.calibrationX[0] + ","
-			+ g_PendantRomSettings.calibrationX[2] + ","
-			+ g_PendantRomSettings.calibrationX[3] + ","
-			+ g_PendantRomSettings.calibrationX[1] + ","
-			+ g_PendantRomSettings.calibrationY[0] + ","
-			+ g_PendantRomSettings.calibrationY[2] + ","
-			+ g_PendantRomSettings.calibrationY[3] + ","
-			+ g_PendantRomSettings.calibrationY[1]);
-	}
-}
-
-// Issues feed hold, and then soft reset once Hold:0 is reached
-function SafeStop(force)
-{
-	if (force || !IsStableIdle())
-	{
-		if (laststatus.comms.runStatus == "Hold:0" || laststatus.comms.runStatus == "Door:0")
-		{
-			socket.emit('stop', {stop: true, jog: false, abort: false});
-			g_SafeStopPending = 0;
-		}
-		else
-		{
-			socket.emit('serialInject', '!'); // feed hold
-			g_SafeStopPending = (force || laststatus.comms.runStatus == "Idle") ? 2 : 1;
-		}
-	}
-}
-
-// Stops the current operation as gently as possible
-function SmartStop()
-{
-	if (laststatus.comms.runStatus == "Jog" ||
-		(laststatus.comms.runStatus == "Running" && (g_JogXYLocation != undefined || g_JogWQueue != undefined || g_ProbeJog != undefined)))
-	{
-		socket.emit('stop', {stop: false, jog: true, abort: false});
-	}
-	else if (laststatus.comms.runStatus == "Run" || g_ProbeJog != undefined)
-	{
-		// pause, wait for hold0, then stop
-		SafeStop(g_ProbeJog == -1);
-	}
-	else
-	{
-		// immediate abort in all other cases
-		socket.emit('stop', {stop: false, jog: false, abort: true});
+		WritePort("CALIBRATION:" + g_PendantRomSettings.calibrationX.join(',') + "," + g_PendantRomSettings.calibrationY.join(','));
 	}
 }
 
 // Returns true if value + delta is within the safe area
 function IsSafeAbsoluteMove(value, delta, axis, bInches)
 {
-	if (!g_PendantSettings.safeLimitsEnabled)
+	if (!g_PendantSettings.safeLimits)
 	{
 		return true;
 	}
 
-	var limits = GetSafeLimits(axis);
-	var min = limits.min;
-	var max = limits.max;
+	const limits = GetSafeLimits(axis);
+	let min = limits.min;
+	let max = limits.max;
+	if (axis == 'A' && min == max)
+	{
+		return true;
+	}
 	if (min >= max) return false; // bad range
 	if (bInches)
 	{
@@ -569,14 +503,18 @@ function IsSafeAbsoluteMove(value, delta, axis, bInches)
 // Clamps value + delta to keep it within the safe range for the axis
 function ClampSafeAbsoluteMove(value, delta, axis, bInches)
 {
-	if (!g_PendantSettings.safeLimitsEnabled)
+	if (!g_PendantSettings.safeLimits)
 	{
 		return value + delta;
 	}
 
-	var limits = GetSafeLimits(axis);
-	var min = limits.min;
-	var max = limits.max;
+	const limits = GetSafeLimits(axis);
+	let min = limits.min;
+	let max = limits.max;
+	if (axis == 'A' && min == max)
+	{
+		return value + delta;
+	}
 	if (min >= max) return value; // bad range
 	if (bInches)
 	{
@@ -595,244 +533,23 @@ function ClampSafeAbsoluteMove(value, delta, axis, bInches)
 	return value;
 }
 
-// Jogging with the wheel
-var g_JogAxis; // 'X', 'Y' or 'Z'
-var g_JogStep;
-var g_bJogInches;
-var g_JogWLocation; // the last submitted target for g_JogAxis
-var g_JogWQueue; // number of queued steps along g_JogAxis
-var g_JogWTimer;
-var g_LastWheelMoveTime;
-var g_ErrorListeners;
-
 // Jogging with joystick
-var g_JogXYLocation; // last known joystick jog location in MCS. always in mm
-var g_JogXYTimer;
 var g_JogJoystick = {X: 0, Y: 0}; // last received joystick position
-var g_JogCancelPendingTime = undefined; // to cancel jog on next job complete
-var g_JogXYState = undefined; // true - running, false - stopping, undefined - inactive
-var g_JogXYTime;
-
-// New jog
 var g_JogXYSettings = false;
-var g_JogXYRepeater = undefined;
-var g_JogJoystickTime = undefined;
 
-// Temporary replacement for the default 'toastError' listener, which ignores Error 8 during jogging.
-function HandleJogWError(data)
+function TickJogXY()
 {
-	if (data.startsWith("error: 8"))
+	if (g_JogXYSettings)
 	{
-		socket.emit('clearAlarm', 0);
-		socket.emit('serialInject', "?");
-		printLog("ERROR 8 HANDLED");
-	}
-	else if (g_ErrorListeners != undefined)
-	{
-		for (var i = 0; i < g_ErrorListeners.length; i++)
-		{
-			g_ErrorListeners[i](data);
-		}
+		socket.emit('analogJog', {dx: g_JogJoystick.X, dy: g_JogJoystick.Y, dz: 0, settings: g_JogXYSettings});
+		requestAnimationFrame(TickJogXY);
 	}
 }
 
-// Begins jogging with the wheel
-function BeginJogW()
+function ClearJogXY()
 {
-	var axisL = g_JogAxis.toLowerCase();
-	g_LastBusyTime = Date.now(); // force state as busy
-	g_JogWLocation = laststatus.machine.position.work[axisL] + laststatus.machine.position.offset[axisL];
-
-	// HACK: There is a bug in Grbl that sometimes a $J command gets into a Run state instead of Jog. The next $J
-	// will trigger Error 8, because $J is not allowed during the Run state. Here we replace the entire list of
-	// 'toastError' listeners with our own function, which ignores the error. The list will be restored in EndJogW.
-	g_ErrorListeners = Array.from(socket.listeners('toastError'));
-	socket.off('toastError');
-	socket.on('toastError', HandleJogWError);
-}
-
-// Cleanup after jogging with the wheel
-function EndJogW()
-{
-	if (g_JogWTimer != undefined)
-	{
-		clearInterval(g_JogWTimer);
-		g_JogWTimer = undefined;
-	}
-	g_JogAxis = undefined;
-	g_bJogInches = undefined;
-	g_JogWLocation = undefined;
-	g_JogWQueue = undefined;
-
-	if (g_ErrorListeners != undefined)
-	{
-		socket.off('toastError');
-		for (var i = 0; i < g_ErrorListeners.length; i++)
-		{
-			socket.on('toastError', g_ErrorListeners[i]);
-		}
-		g_ErrorListeners = undefined;
-	}
-}
-
-// Called periodically to process the queue of wheel jog requests
-function UpdateJogW()
-{
-	if (g_JogWQueue == 0 && IsStableIdle())
-	{
-		EndJogW();
-		return;
-	}
-
-	if (Date.now() - g_LastWheelMoveTime > WHEEL_JOG_STOP_TIME)
-	{
-		// wheel stopped, clear the queue
-		g_JogWQueue = 0;
-		return;
-	}
-
-	var step = Math.abs(g_JogStep) * (g_bJogInches ? 25.4 : 1); // jog step in mm
-	var feedT;
-	switch (g_JogAxis)
-	{
-		case "X": feedT = grblParams.$110; break;
-		case "Y": feedT = grblParams.$111; break;
-		case "Z": feedT = grblParams.$112; break;
-	}
-	var feed = Math.min(feedT, step * 6000); // limit feed to 100 steps per second
-
-	var maxDist = feedT * WHEEL_JOG_AHEAD_TIME / 60000; // travel distance to keep in the queue
-
-	var axisL = g_JogAxis.toLowerCase();
-	var current = laststatus.machine.position.work[axisL] + laststatus.machine.position.offset[axisL]; // current absolute position
-	var dist = Math.abs(g_JogWLocation - current);
-
-	// determine how many steps from the queue can be processed in WHEEL_JOG_AHEAD_TIME
-	var count = 0;
-	for (; count < g_JogWQueue; count++)
-	{
-		if (dist > 0.01 && dist + step > maxDist)
-		{
-			break; // have enough for WHEEL_JOG_AHEAD_TIME
-		}
-		dist += step;
-	}
-
-	if (count > 0)
-	{
-		// determine the target location
-		var absValue = g_JogWLocation;
-		if (g_bJogInches) { absValue /= 25.4; }
-
-		var delta = 0;
-		for (var i = 0; i < count; i++)
-		{
-			if (IsSafeAbsoluteMove(absValue, delta + g_JogStep, g_JogAxis, g_bJogInches))
-			{
-				delta += g_JogStep;
-			}
-			else
-			{
-				break;
-			}
-		}
-		g_JogWQueue -= count;
-
-		if (delta != 0)
-		{
-			absValue += delta;
-			// absolute move in machine space, inches or mm
-			var gcode = "$J=G90 G53 " + (g_bJogInches ? "G20 " : "G21 ") + g_JogAxis + absValue.toFixed(3) + " F" + feed.toFixed(0);
-			sendGcode(gcode);
-			g_JogWLocation = g_bJogInches ? absValue * 25.4 : absValue;
-		}
-	}
-}
-
-// Begins jogging with the joystick
-function BeginJogXY()
-{
-	g_JogXYLocation =
-	{
-		X: laststatus.machine.position.work.x + laststatus.machine.position.offset.x,
-		Y: laststatus.machine.position.work.y + laststatus.machine.position.offset.y,
-	};
-
-	g_JogXYTime = Date.now() - 200;
-	g_JogXYState = true;
-	UpdateJogXY();
-}
-
-// Queues a jog increment. dt - time duration in seconds
-// Returns true if a command was queued
-function QueueJogXY(joyX, joyY, dt)
-{
-	if (joyX == 0 && joyY == 0)
-	{
-		return false;
-	}
-	var feedX = grblParams.$110 / 60; // mm/sec
-	var feedY = grblParams.$111 / 60; // mm/sec
-	// requested move in mm
-	var newX = ClampSafeAbsoluteMove(g_JogXYLocation.X, joyX * feedX * dt / JOYSTICK_STEPS, 'X', false);
-	var newY = ClampSafeAbsoluteMove(g_JogXYLocation.Y, joyY * feedY * dt / JOYSTICK_STEPS, 'Y', false);
-	var dx = newX - g_JogXYLocation.X;
-	var dy = newY - g_JogXYLocation.Y;
-	if (dx == 0 && dy == 0)
-	{
-		return false;
-	}
-
-	var feed = (Math.sqrt(dx * dx + dy * dy) / dt) * 60;
-	// absolute machine move, mm
-	var gcode = "$J=G53 G90 G21" + " X" + newX.toFixed(3) + " Y" + newY.toFixed(3) + " F" + feed.toFixed(0);
-	sendGcode(gcode);
-	g_JogXYLocation.X = newX;
-	g_JogXYLocation.Y = newY;
-	return true;
-}
-
-// Updates the advanced jog state after "ok" event is received
-function UpdateJogXY()
-{
-	if (laststatus.comms.runStatus != "Idle" && laststatus.comms.runStatus != "Jog" && laststatus.comms.runStatus != "Running")
-	{
-		g_JogXYState = false;
-	}
-	if (g_JogXYState == true)
-	{
-		var t = Date.now();
-		var dt = (t - g_JogXYTime) / 1000;
-		g_JogXYTime = t;
-
-		if (dt > 0 && !QueueJogXY(g_JogJoystick.X, g_JogJoystick.Y, dt))
-		{
-			g_JogXYState = undefined;
-		}
-	}
-	else if (g_JogXYState == false)
-	{
-		socket.emit('stop', {stop: false, jog: true, abort: false});
-		g_JogXYState = undefined;
-	}
-}
-
-// Clears the jog XY state
-function ClearJogXY(abort)
-{
-	if (abort)
-	{
-		g_JogXYState = undefined;
-	}
-	else if (g_JogXYState == true)
-	{
-		g_JogXYState = false;
-	}
-	if (g_JogXYTimer != undefined)
-	{
-		clearInterval(g_JogXYTimer);
-		g_JogXYTimer = undefined;
-	}
+	g_JogXYSettings = false;
+	socket.emit('analogJog', {stop: true});
 }
 
 // Handles the jog commands from the pendant
@@ -841,7 +558,7 @@ function HandleJogCommand(command)
 	if (COM_LOG_LEVEL >= 2) { console.log("#JOG#", command); }
 	// 0LX - go to work zero on X
 	// RIGX0.010 - round X to 0.010 inches in global space (must be idle)
-	// WMX2*0.10 - wheel X by 2*0.10mm (must be idle or jogging)
+	// WMLX2*0.10 - wheel X by 2*0.10mm in local space (must be idle or jogging)
 	// JXY-2,3 - joystick is at -2,3
 	// NXY-2,3 - joystick is at -2,3 (nudge speed)
 
@@ -849,18 +566,18 @@ function HandleJogCommand(command)
 	{
 		// go to zero
 		if (laststatus.comms.runStatus != "Idle") { return; }
-		var space = command[1]; // L or G
+		const space = command[1]; // L or G
 		if (space != 'L' && space != 'G') { return; }
-		var work = space == 'L';
+		const work = space == 'L';
 
-		var axis = command[2]; // X/Y/Z
-		if (axis < 'X' || axis > 'Z') { return; }
-		var axisL = axis.toLowerCase();
+		const axis = command[2]; // X/Y/Z/A
+		if ("XYZA".indexOf(axis) == -1) { return; }
+		const axisL = axis.toLowerCase();
 
-		var pos = laststatus.machine.position;
-		var globalValue = pos.work[axisL] + pos.offset[axisL];
+		const pos = laststatus.machine.position;
+		const globalValue = pos.work[axisL] + pos.offset[axisL];
 
-		var newValue;
+		let newValue;
 		if (work)
 		{
 			newValue = ClampSafeAbsoluteMove(globalValue, -pos.work[axisL], axis, false) - pos.offset[axisL];
@@ -870,17 +587,18 @@ function HandleJogCommand(command)
 			newValue = ClampSafeAbsoluteMove(globalValue, -globalValue, axis, false);
 		}
 
-		var feedT;
+		let feedT;
 		switch (axis)
 		{
 			case "X": feedT = grblParams.$110; break;
 			case "Y": feedT = grblParams.$111; break;
 			case "Z": feedT = grblParams.$112; break;
+			case "A": feedT = grblParams.$113; break;
 		}
 
 		// absolute move, work or machine, mm
 		// use max speed allowed by the axis
-		var gcode = "$J=G90 G21 " + (work ? "" : "G53 ") + axis + newValue.toFixed(3) + " F" + feedT;
+		const gcode = "$J=G90 G21 " + (work ? "" : "G53 ") + axis + newValue.toFixed(3) + " F" + feedT;
 		sendGcode(gcode);
 		return;
 	}
@@ -890,31 +608,31 @@ function HandleJogCommand(command)
 		// align to nearest
 		if (laststatus.comms.runStatus != "Idle") { return; }
 
-		var units = command[1]; // M or I
-		if (units != 'I' && units != 'M') { return; }
-		var bInches = units == 'I';
+		const units = command[1]; // M or I
+		if ("IMA".indexOf(units) == -1) { return; }
+		const bInches = units == 'I';
 
-		var space = command[2]; // L or G
+		const space = command[2]; // L or G
 		if (space != 'L' && space != 'G') { return; }
-		var work = space == 'L';
+		const work = space == 'L';
 
-		var axis = command[3]; // X/Y/Z
-		if (axis < 'X' || axis > 'Z') { return; }
-		var axisL = axis.toLowerCase();
+		const axis = command[3]; // X/Y/Z/A
+		if ("XYZA".indexOf(axis) == -1) { return; }
+		const axisL = axis.toLowerCase();
 
-		var step = Number(command.substring(4));
+		const step = Number(command.substring(4));
 
-		var pos = laststatus.machine.position;
-		var globalValue = pos.work[axisL] + pos.offset[axisL];
+		const pos = laststatus.machine.position;
+		let globalValue = pos.work[axisL] + pos.offset[axisL];
 		if (bInches) { globalValue /= 25.4; }
 
-		var oldValue = globalValue;
+		let oldValue = globalValue;
 		if (work)
 		{
 			oldValue -= bInches ? (pos.offset[axisL] / 25.4) : pos.offset[axisL];
 		}
 
-		var roundedValue = Math.round(oldValue / step) * step;
+		let roundedValue = Math.round(oldValue / step) * step;
 		if (!IsSafeAbsoluteMove(globalValue, roundedValue - oldValue, axis, bInches))
 		{
 			// rounded position not safe, try rounding in the other direction
@@ -925,17 +643,18 @@ function HandleJogCommand(command)
 			}
 		}
 
-		var feedT;
+		let feedT;
 		switch (axis)
 		{
 			case "X": feedT = grblParams.$110; break;
 			case "Y": feedT = grblParams.$111; break;
 			case "Z": feedT = grblParams.$112; break;
+			case "A": feedT = grblParams.$113; break;
 		}
 		feedT /= bInches ? 25.4 : 1;
 
 		// absolute move, work or machine, inches or mm
-		var gcode = "$J=G90 " + (work ? "" : "G53 ") + (bInches ? "G20 " : "G21 ") + axis + roundedValue.toFixed(3) + " F" + feedT;
+		const gcode = "$J=G90 " + (work ? "" : "G53 ") + (bInches ? "G20 " : "G21 ") + axis + roundedValue.toFixed(3) + " F" + feedT;
 		sendGcode(gcode);
 		return;
 	}
@@ -943,171 +662,88 @@ function HandleJogCommand(command)
 	if (command[0] == 'W')
 	{
 		// hand wheel
-		var units = command[1]; // M or I
-		if (units != 'I' && units != 'M') { return; }
-		var inches = units == 'I';
+		const units = command[1]; // M or I
+		if ("IMA".indexOf(units) == -1) { return; }
+		const inches = units == 'I';
 
-		var axis = command[2]; // X/Y/Z
-		if (axis < 'X' || axis > 'Z') { return; }
+		const space = command[2]; // L or G
+		if (space != 'L' && space != 'G') { return; }
+		const work = space == 'L';
 
-		var mul = command.indexOf('*');
-		var count = Number(command.substring(3, mul));
-		var step = Number(command.substring(mul + 1));
+		const axis = command[3]; // X/Y/Z
+		if ("XYZA".indexOf(axis) == -1) { return; }
+
+		const mul = command.indexOf('*');
+		let count = Number(command.substring(4, mul));
+		let step = Number(command.substring(mul + 1));
 		if (count < 0)
 		{
 			count = -count;
 			step = -step;
 		}
+		step *= inches ? 25.4 : 1;
 
-		if (GROOVE_CONTROL_VERSION >= 1001)
+		let speed;
+		switch (axis)
 		{
-			var speed;
-			switch (axis)
-			{
-				case "X": speed = grblParams.$110; break;
-				case "Y": speed = grblParams.$111; break;
-				case "Z": speed = grblParams.$112; break;
-			}
-			speed *= (inches ? 1/25.4 : 1);
-			const limits = GetSafeLimits(axis);
-			const params = {
-				axis: axis.toLowerCase(),
-				min: limits.min * (inches ? 1/25.4 : 1),
-				max: limits.max * (inches ? 1/25.4 : 1),
-				enableLimits: g_PendantSettings.safeLimitsEnabled,
-				units: inches ? "in" : "mm",
-				count: count,
-				step: step,
-				speed: Math.min(speed, Math.abs(step) * 6000), // limit the speed to 100 steps per second (6000 steps per minute)
-				timeout: WHEEL_JOG_STOP_TIME,
-			};
-			socket.emit('mpgJog', params);
-			return;
+			case "X": speed = grblParams.$110; break;
+			case "Y": speed = grblParams.$111; break;
+			case "Z": speed = grblParams.$112; break;
+			case "A": speed = grblParams.$113; break;
 		}
 
-		if (axis != g_JogAxis || inches != g_bJogInches)
-		{
-			// axis or unit is switched, clear everything
-			EndJogW();
-			g_JogWQueue = 0;
-			g_JogStep = step;
-			g_JogAxis = axis;
-			g_bJogInches = inches;
-		}
-		else if (step != g_JogStep)
-		{
-			// only the step has changed, just clear the queue
-			g_JogWQueue = 0;
-			g_JogStep = step;
-		}
+		const limits = GetSafeLimits(axis);
+		const enableLimits = g_PendantSettings.safeLimits && limits.max > limits.min;
+		const params = {
+			axis: axis.toLowerCase(),
+			min: limits.min,
+			max: limits.max,
+			enableLimits: enableLimits,
+			work: work,
+			resolution: inches ? 0.0254 : 0.01,
+			step: step,
+			count: count,
+			speed: Math.min(speed, Math.abs(step) * 6000), // limit the speed to 100 steps per second (6000 steps per minute)
+			timeout: WHEEL_JOG_STOP_TIME,
+		};
 
-		g_JogWQueue += count;
-
-		g_LastWheelMoveTime = Date.now();
-
-		if (g_JogWTimer == undefined)
-		{
-			g_JogWLocation = undefined;
-			if (IsStableIdle())
-			{
-				BeginJogW();
-				UpdateJogW();
-			}
-			g_JogWTimer = setInterval(function()
-			{
-				if (g_JogWLocation == undefined && IsStableIdle())
-				{
-					BeginJogW();
-				}
-				if (g_JogWLocation != undefined)
-				{
-					UpdateJogW();
-				}
-			}, 100);
-		}
-
+		socket.emit('mpgJog', params);
 		return;
 	}
 
 	if (command.startsWith("JXY") || command.startsWith("NXY"))
 	{
 		// joystick input
-		var xy = command.substring(3).split(',').map((x) => parseFloat(x));
-		if (GROOVE_CONTROL_VERSION >= 1001)
+		const xy = command.substring(3).split(',').map((x) => parseFloat(x));
+		if (xy[0] != 0 || xy[1] != 0)
 		{
-			if (xy[0] != 0 || xy[1] != 0)
+			if (!g_JogXYSettings)
 			{
-				if (!g_JogXYSettings)
-				{
-					const limitsX = GetSafeLimits('X');
-					const limitsY = GetSafeLimits('Y');
-					g_JogXYSettings = {
-						minX: limitsX.min, minY: limitsY.min, minZ: 0,
-						maxX: limitsX.max, maxY: limitsY.max, maxZ: 0,
-						enableLimits: g_PendantSettings.safeLimitsEnabled,
-						speedXY: Math.min(parseFloat(grblParams.$110), parseFloat(grblParams.$111)),
-						speedZ: 0
-					};
-					g_JogXYRepeater = setInterval(function() {
-						let time = new Date().getTime();
-						if (time > g_JogJoystickTime + 100)
-						{
-							g_JogJoystickTime = time;
-							socket.emit('analogJog', {dx: g_JogJoystick.X, dy: g_JogJoystick.Y, dz: 0, settings: g_JogXYSettings});
-						}
-					}, 100);
-				}
-				const scale = command.startsWith("NXY") ? (g_PendantSettings.zProbe.nudgeSpeed / (100 * JOYSTICK_STEPS)) : (1 / JOYSTICK_STEPS);
-				g_JogJoystick = {X: xy[0] * scale, Y: xy[1] * scale};
-				g_JogJoystickTime = new Date().getTime();
-				socket.emit('analogJog', {dx: g_JogJoystick.X, dy: g_JogJoystick.Y, dz: 0, settings: g_JogXYSettings});
-			}
-			else if (g_JogXYSettings)
-			{
-				g_JogXYSettings = false;
-				if (g_JogXYRepeater)
-				{
-					clearInterval(g_JogXYRepeater);
-					g_JogXYRepeater = undefined;
-				}
-				socket.emit('analogJog', {stop: true});
-			}
-			return;
-		}
-
-		g_JogJoystick = {X: xy[0], Y: xy[1]};
-		if (command.startsWith("NXY"))
-		{
-			g_JogJoystick.X *= g_PendantSettings.zProbe.nudgeSpeed / 100;
-			g_JogJoystick.Y *= g_PendantSettings.zProbe.nudgeSpeed / 100;
-		}
-
-		if (xy[0] == 0 && xy[1] == 0)
-		{
-			// joystick is released, stop immediately
-			ClearJogXY(false);
-			return;
-		}
-
-		if (g_JogXYTimer == undefined && g_JogXYState == undefined)
-		{
-			// just begin the jog on the next stable idle. the "ok" event handler will keep the jogs coming
-			if (IsStableIdle())
-			{
-				BeginJogXY();
+				const limitsX = GetSafeLimits('X');
+				const limitsY = GetSafeLimits('Y');
+				g_JogXYSettings = {
+					minX: limitsX.min, minY: limitsY.min, minZ: 0,
+					maxX: limitsX.max, maxY: limitsY.max, maxZ: 0,
+					enableLimits: !!g_PendantSettings.safeLimits,
+					speedXY: Math.min(parseFloat(grblParams.$110), parseFloat(grblParams.$111)),
+					speedZ: 0,
+					scale: command.startsWith("NXY") ? (g_PendantSettings.zProbe.nudgeSpeed / (100 * JOYSTICK_STEPS)) : (1 / JOYSTICK_STEPS)
+				};
+				g_JogJoystick = {X: xy[0] * g_JogXYSettings.scale, Y: xy[1] * g_JogXYSettings.scale};
+				TickJogXY();
 			}
 			else
 			{
-				g_JogXYTimer = setInterval(function()
-				{
-					if (IsStableIdle())
-					{
-						BeginJogXY();
-						clearInterval(g_JogXYTimer);
-						g_JogXYTimer = undefined;
-					}
-				}, 100);
+				g_JogJoystick = {X: xy[0] * g_JogXYSettings.scale, Y: xy[1] * g_JogXYSettings.scale};
 			}
+			const scale = command.startsWith("NXY") ? (g_PendantSettings.zProbe.nudgeSpeed / (100 * JOYSTICK_STEPS)) : (1 / JOYSTICK_STEPS);
+			g_JogJoystick = {X: xy[0] * scale, Y: xy[1] * scale};
+			socket.emit('analogJog', {dx: g_JogJoystick.X, dy: g_JogJoystick.Y, dz: 0, settings: g_JogXYSettings});
+		}
+		else if (g_JogXYSettings)
+		{
+			g_JogXYSettings = false;
+			socket.emit('analogJog', {stop: true});
 		}
 		return;
 	}
@@ -1125,7 +761,7 @@ function HandleJobMenu()
 		return;
 	}
 
-	var OnEnterJobMenu = $('#pendant').prop('OnEnterJobMenu');
+	const OnEnterJobMenu = $('#pendant').prop('OnEnterJobMenu');
 	if (OnEnterJobMenu != undefined)
 	{
 		OnEnterJobMenu(HandleJobMenuPart2);
@@ -1140,7 +776,7 @@ function HandleJobMenuPart2()
 {
 	if (g_PendantSettings.jobChecklist && g_PendantSettings.jobChecklist.length > 0)
 	{
-		var text = g_PendantSettings.jobChecklist.split('|').map((x) => CHAR_UNCHECKED + " " + x.substring(0, 16)).slice(0, 3);
+		const text = g_PendantSettings.jobChecklist.split('|').map((x) => CHAR_UNCHECKED + " " + x.substring(0, 16)).slice(0, 3);
 		ShowPendantDialog({
 			title: "Job Checklist",
 			text: text,
@@ -1186,7 +822,7 @@ function HandleJobCommand(command)
 	}
 	else if (command == "STOP")
 	{
-		SafeStop(true);
+		socket.emit('stop', 'stop');
 		printLog("Pendant: Stop job");
 	}
 }
@@ -1194,8 +830,8 @@ function HandleJobCommand(command)
 function SetupProbeMode(probeType)
 {
 	// validate probe settings
-	var settings  = (probeType == 0 || probeType == 3) ? g_PendantSettings.zProbe : g_PendantSettings.toolProbe;
-	var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+	const settings  = (probeType == 0 || probeType == 3) ? g_PendantSettings.zProbe : g_PendantSettings.toolProbe;
+	const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
 	if (((probeType != 0 && probeType != 3) || zProbeThickness >= 0) &&
 		settings.seek1.travel > 0 && settings.seek1.feed &&
 		settings.retract1.travel > 0 && settings.retract1.feed)
@@ -1219,15 +855,31 @@ function SetupProbeMode(probeType)
 	});
 }
 
+function probeReportCallbackAlt(success, report)
+{
+	if (!success && report.alarm[0] == '5')
+	{
+		socket.emit('clearAlarm', 1);
+		g_IgnoreAlarm = true;
+		setTimeout(() => { g_IgnoreAlarm = false; }, 1000);
+	}
+	ShowPendantDialog({
+		title: success ? "Probe Complete" : "Probe Failed",
+		text: [
+			"Disconnect probe"],
+		rButton: ["OK"],
+	});
+}
+
 // Handles a successful probe job
 function HandleProbeJobComplete(probeType, probeZ)
 {
-	var showZ = false;
+	let showZ = false;
 	if (probeType == 0 && g_PendantSettings.zProbe.useProbeResult)
 	{
 		// z-probe
-		var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
-		var gcode = "G10 G21 P0 L2 Z" + (probeZ - zProbeThickness).toFixed(3);
+		const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+		const gcode = "G10 G21 P0 L2 Z" + (probeZ - zProbeThickness).toFixed(3);
 		sendGcode(gcode);
 		showZ = true;
 	}
@@ -1240,9 +892,9 @@ function HandleProbeJobComplete(probeType, probeZ)
 	else if (probeType == 2)
 	{
 		// new tool - adjust work Z
-		var delta = probeZ - g_TloRefZ;
+		const delta = probeZ - g_TloRefZ;
 		g_TloRefZ = probeZ;
-		var gcode = "G10 G21 P0 L2 Z" + (laststatus.machine.position.offset.z + delta).toFixed(3);
+		const gcode = "G10 G21 P0 L2 Z" + (laststatus.machine.position.offset.z + delta).toFixed(3);
 		sendGcode(gcode);
 		showZ = true;
 		if (window.LastWcs != undefined && typeof(window.LastWcs.Z) == "number")
@@ -1252,12 +904,12 @@ function HandleProbeJobComplete(probeType, probeZ)
 	}
 	else if (probeType == 3)
 	{
-		var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+		const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
 		probeZ = (probeZ - zProbeThickness - laststatus.machine.position.offset.z).toFixed(3);
 		showZ = true;
 	}
 
-	var text = [];
+	let text = [];
 	if (showZ)
 	{
 		text.push("^ Z = " + probeZ + " mm");
@@ -1282,7 +934,7 @@ function HandleProbeCommand(command)
 {
 	if (command.startsWith("ENTER"))
 	{
-		var probeType = Number(command[5]);
+		const probeType = Number(command[5]);
 		g_ProbeZDownFeed = Math.min(Math.max((probeType == 1 || probeType == 2) ? g_PendantSettings.toolProbe.downSpeed : g_PendantSettings.zProbe.downSpeed, 10), 100);
 		if (probeType == 0 && g_PendantSettings.zProbe.style == "default")
 		{
@@ -1334,18 +986,21 @@ function HandleProbeCommand(command)
 		{
 			return;
 		}
-		if (g_PendantSettings.safeLimitsEnabled)
+		let gcode;
+		if (g_PendantSettings.safeLimits)
 		{
-			var limits = GetSafeLimits('Z');
+			const limits = GetSafeLimits('Z');
 			if (laststatus.machine.position.work.z + laststatus.machine.position.offset.z < limits.max)
 			{
 				gcode = "$J=G53 G21 G90 Z" + limits.max.toFixed(3) + " F" + grblParams.$112;
-				sendGcode(gcode);
 			}
 		}
 		else
 		{
-			var gcode = "$J=G21 G91 Z100" + " F" + grblParams.$112;
+			gcode = "$J=G21 G91 Z100" + " F" + grblParams.$112;
+		}
+		if (gcode)
+		{
 			sendGcode(gcode);
 		}
 		g_ProbeJog = 1;
@@ -1357,11 +1012,11 @@ function HandleProbeCommand(command)
 			// not idle or the probe is touching. can't go any lower
 			return;
 		}
-		var feed = grblParams.$112 * g_ProbeZDownFeed / 100;
-		var gcode;
-		if (g_PendantSettings.safeLimitsEnabled)
+		const feed = grblParams.$112 * g_ProbeZDownFeed / 100;
+		let gcode;
+		if (g_PendantSettings.safeLimits)
 		{
-			var limits = GetSafeLimits('Z');
+			const limits = GetSafeLimits('Z');
 			if (laststatus.machine.position.work.z + laststatus.machine.position.offset.z > limits.min)
 			{
 				if (SAFE_PROBE_JOG)
@@ -1385,7 +1040,10 @@ function HandleProbeCommand(command)
 				gcode = "$J=G21 G91 Z-100" + " F" + feed.toFixed(0);
 			}
 		}
-		sendGcode(gcode);
+		if (gcode)
+		{
+			sendGcode(gcode);
+		}
 		g_ProbeJog = -1;
 		if (SAFE_PROBE_JOG)
 		{
@@ -1395,6 +1053,10 @@ function HandleProbeCommand(command)
 				// clear the probe jog if the probe is touched
 				g_ProbeJog = undefined;
 				socket.off('prbResult');
+				if (SAFE_PROBE_JOG_GRBL && probe.state == 1)
+				{
+					sendGcode("G0 G91 G21 Z0.01\nG4 P0");
+				}
 			});
 		}
 	}
@@ -1402,25 +1064,21 @@ function HandleProbeCommand(command)
 	{
 		if (g_ProbeJog != undefined)
 		{
-			if (SAFE_PROBE_JOG)
-			{
-				SmartStop();
-			}
-			else
-			{
-				socket.emit('stop', {stop: false, jog: true, abort: false});
-			}
+			socket.emit('stop', (SAFE_PROBE_JOG && g_ProbeJog == -1) ? 'stop' : 'jog');
 			g_ProbeJog = undefined;
 		}
 	}
 	else if (command.startsWith("START"))
 	{
-		var probeType = Number(command[5]);
+		const probeType = Number(command[5]);
 		if (probeType == 0 && g_PendantSettings.zProbe.style == "default")
 		{
 			if (Metro.dialog.isOpen('#xyzProbeWindow'))
 			{
+				const probeReportCallbackOld = window.probeReportCallback; // temporarily replace the callback for the next runProbeNew
+				window.probeReportCallback = probeReportCallbackAlt;
 				runProbeNew();
+				window.probeReportCallback = probeReportCallbackOld;
 				Metro.dialog.close('#xyzProbeWindow');
 				return;
 			}
@@ -1428,14 +1086,15 @@ function HandleProbeCommand(command)
 		else if (laststatus.comms.runStatus == "Idle")
 		{
 			// initiate seek 1
-			var settings = (probeType == 0 || probeType == 3) ? g_PendantSettings.zProbe : g_PendantSettings.toolProbe;
-			var feed = Math.max(Math.min(settings.seek1.feed, grblParams.$112), 10);
-			var gcode = "G38.3 G21 G91 Z-" + settings.seek1.travel.toFixed(3) + " F" + feed.toFixed(0);
-			g_LastProbeZ = undefined;
+			const settings = (probeType == 0 || probeType == 3) ? g_PendantSettings.zProbe : g_PendantSettings.toolProbe;
+			const feed = Math.max(Math.min(settings.seek1.feed, grblParams.$112), 10);
 			socket.off('prbResult');
-			sendGcode(gcode);
+			{
+				const gcode = "G38.3 G21 G91 Z-" + settings.seek1.travel.toFixed(3) + " F" + feed.toFixed(0);
+				sendGcode(gcode);
+			}
 
-			var pass = 1;
+			let pass = 1;
 			socket.on('prbResult', function(probe)
 			{
 				if (probe.state == 0)
@@ -1454,16 +1113,16 @@ function HandleProbeCommand(command)
 				{
 					// retract 1
 					pass = 2;
-					var gcode = "G4 P0.4"; // wait a bit
+					let gcode = "G4 P0.4"; // wait a bit
 					if (probeType == 0 && g_PendantSettings.zProbe.style == "single" && !g_PendantSettings.zProbe.useProbeResult)
 					{
-						var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+						const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
 						gcode += "\nG10 G21 P0 L20 Z" + Number(zProbeThickness).toFixed(3);
 					}
-					var maxZ = GetSafeLimits('Z').max;
-					var travel = settings.retract1.travel;
-					var feed = Math.max(Math.min(settings.retract1.feed, grblParams.$112), 10);
-					if (settings.style == "single" && g_PendantSettings.safeLimitsEnabled && travel > maxZ - probe.z)
+					const maxZ = GetSafeLimits('Z').max;
+					let travel = settings.retract1.travel;
+					let feed = Math.max(Math.min(settings.retract1.feed, grblParams.$112), 10);
+					if (settings.style == "single" && g_PendantSettings.safeLimits && travel > maxZ - probe.z)
 					{
 						if (probe.z < maxZ)
 						{
@@ -1485,12 +1144,8 @@ function HandleProbeCommand(command)
 					else
 					{
 						// finished (single pass)
-						g_LastProbeZ = probe.z;
-						socket.emit('runJob', {
-							data: gcode,
-							isJob: false,
-							completedMsg: "Probe Complete" + probeType,
-							fileName: ""
+						socket.emit('runJob', {data: gcode}, (success) => {
+							if (success) HandleProbeJobComplete(probeType, probe.z);
 						});
 						socket.off('prbResult');
 					}
@@ -1499,16 +1154,16 @@ function HandleProbeCommand(command)
 				{
 					// retract 2
 					pass = 3;
-					var gcode = "G4 P0.4"; // wait a bit
+					let gcode = "G4 P0.4"; // wait a bit
 					if (probeType == 0 && !g_PendantSettings.zProbe.useProbeResult)
 					{
-						var zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
+						const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
 						gcode += "\nG10 G21 P0 L20 Z" + Number(zProbeThickness).toFixed(3);
 					}
-					var maxZ = GetSafeLimits('Z').max;
-					var travel = settings.retract2.travel;
-					var feed = Math.max(Math.min(settings.retract2.feed, grblParams.$112), 10);
-					if (g_PendantSettings.safeLimitsEnabled && travel > maxZ - probe.z)
+					const maxZ = GetSafeLimits('Z').max;
+					let travel = settings.retract2.travel;
+					let feed = Math.max(Math.min(settings.retract2.feed, grblParams.$112), 10);
+					if (g_PendantSettings.safeLimits && travel > maxZ - probe.z)
 					{
 						if (probe.z < maxZ)
 						{
@@ -1521,12 +1176,8 @@ function HandleProbeCommand(command)
 					}
 
 					// finished (dual pass)
-					g_LastProbeZ = probe.z;
-					socket.emit('runJob', {
-						data: gcode,
-						isJob: false,
-						completedMsg: "Probe Complete" + probeType,
-						fileName: ""
+					socket.emit('runJob', {data: gcode}, (success) => {
+						if (success) HandleProbeJobComplete(probeType, probe.z);
 					});
 					socket.off('prbResult');
 				}
@@ -1536,11 +1187,11 @@ function HandleProbeCommand(command)
 	else if (command == "GOTOSENSOR")
 	{
 		// go to tool probe
-		var feedZ = grblParams.$112;
-		var feedXY = grblParams.$110;
-		var gcode = "$J=G53 G21 G90 Z" + g_PendantSettings.toolProbe.location.Z.toFixed(3) + " F" + feedZ;
-		var probeX = g_PendantSettings.toolProbe.location.X;
-		var probeY = g_PendantSettings.toolProbe.location.Y;
+		const feedZ = grblParams.$112;
+		const feedXY = grblParams.$110;
+		let gcode = "$J=G53 G21 G90 Z" + g_PendantSettings.toolProbe.location.Z.toFixed(3) + " F" + feedZ;
+		let probeX = g_PendantSettings.toolProbe.location.X;
+		let probeY = g_PendantSettings.toolProbe.location.Y;
 		if (g_PendantSettings.toolProbe.randomXY > 0)
 		{
 			probeX += g_PendantSettings.toolProbe.randomXY * (Math.random() * 2 - 1);
@@ -1572,7 +1223,7 @@ function FeedSpeedRateUpdate()
 	}
 	else if (g_TargetFeedRate != undefined)
 	{
-		var delta = g_TargetFeedRate - laststatus.machine.overrides.feedOverride;
+		const delta = g_TargetFeedRate - laststatus.machine.overrides.feedOverride;
 		if (delta != 0)
 		{
 			if (delta >= 10)
@@ -1605,7 +1256,7 @@ function FeedSpeedRateUpdate()
 	}
 	else if (g_TargetSpeedRate != undefined)
 	{
-		var delta = g_TargetSpeedRate - laststatus.machine.overrides.spindleOverride;
+		const delta = g_TargetSpeedRate - laststatus.machine.overrides.spindleOverride;
 		if (delta != 0)
 		{
 			if (delta >= 10)
@@ -1667,17 +1318,19 @@ function PendantComHandler(data)
 	if (data.startsWith("CALIBRATION:"))
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("#CALIBRATION#"); }
-		var cal = data.substring(12).split(',').map((x) => Number(x));
+		const cal = data.substring(12).split(',').map((x) => Number(x));
 
 		g_PendantRomSettings.calibrationX[0] = cal[0];
-		g_PendantRomSettings.calibrationX[2] = cal[1];
-		g_PendantRomSettings.calibrationX[3] = cal[2];
-		g_PendantRomSettings.calibrationX[1] = cal[3];
+		g_PendantRomSettings.calibrationX[1] = cal[1];
+		g_PendantRomSettings.calibrationX[2] = cal[2];
+		g_PendantRomSettings.calibrationX[3] = cal[3];
+		g_PendantRomSettings.calibrationX[4] = cal[4];
 
-		g_PendantRomSettings.calibrationY[0] = cal[4];
-		g_PendantRomSettings.calibrationY[2] = cal[5];
-		g_PendantRomSettings.calibrationY[3] = cal[6];
-		g_PendantRomSettings.calibrationY[1] = cal[7];
+		g_PendantRomSettings.calibrationY[0] = cal[5];
+		g_PendantRomSettings.calibrationY[1] = cal[6];
+		g_PendantRomSettings.calibrationY[2] = cal[7];
+		g_PendantRomSettings.calibrationY[3] = cal[8];
+		g_PendantRomSettings.calibrationY[4] = cal[9];
 
 		return;
 	}
@@ -1702,7 +1355,7 @@ function PendantComHandler(data)
 	if (data.startsWith("DIALOG:"))
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("#DIALOG#"); }
-		var dlg = data.substring(7).split(',').map((x) => Number(x));
+		const dlg = data.substring(7).split(',').map((x) => Number(x));
 		if (dlg[0] == g_DialogId)
 		{
 			g_DialogId = 0;
@@ -1721,9 +1374,26 @@ function PendantComHandler(data)
 	// joystick position for calibration
 	if (data.startsWith("RAWJOY:"))
 	{
-		var xy = data.substring(7).split(',').map((x) => Number(x));
-		g_RawJoyX = xy[0];
-		g_RawJoyY = xy[1];
+		const xy = data.substring(7).split(',').map((x) => Number(x));
+		if ($('#PendantSwapXY').prop('checked'))
+		{
+			g_RawJoyX = xy[1];
+			g_RawJoyY = xy[0];
+		}
+		else
+		{
+			g_RawJoyX = xy[0];
+			g_RawJoyY = xy[1];
+		}
+		if ($('#PendantInvertX').prop('checked'))
+		{
+			g_RawJoyX = JOYSTICK_RANGE - 1 - g_RawJoyX;
+		}
+		if ($('#PendantInvertY').prop('checked'))
+		{
+			g_RawJoyY = JOYSTICK_RANGE - 1 - g_RawJoyY;
+		}
+
 		UpdateCalibration();
 		return;
 	}
@@ -1747,15 +1417,15 @@ function PendantComHandler(data)
 
 	if (data == "STOP")
 	{
-		SmartStop();
-		ClearJogXY(true);
+		socket.emit('stop', 'smart');
+		ClearJogXY();
 		return;
 	}
 
 	if (data == "ABORT")
 	{
-		socket.emit('stop', {stop: false, jog: false, abort: true});
-		ClearJogXY(true);
+		socket.emit('stop', 'abort');
+		ClearJogXY();
 		return;
 	}
 
@@ -1768,12 +1438,9 @@ function PendantComHandler(data)
 	if (data.startsWith("SET0:"))
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("#SET0#"); }
-		if (data.length >= 6 && data[5] >= 'X' && data[5] <= 'Z')
+		if (data.length >= 6 && "XYZA".indexOf(data[5]) != -1)
 		{
-			if (GROOVE_CONTROL_VERSION >= 1000)
-			{
-				captureWcsHistory('Before <b>Pendant Set Zero</b>');
-			}
+			captureWcsHistory('Before <b>Pendant Set Zero</b>');
 			sendGcode("G10 P0 L20 " + data[5] + "0");
 		}
 		return;
@@ -1815,14 +1482,14 @@ function PendantComHandler(data)
 	if (data.startsWith("FEED:"))
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("#FEED#"); }
-		var val = Number(data.substring(5)) * WHEEL_OVERRIDE_STEP;
+		let val = Number(data.substring(5)) * WHEEL_OVERRIDE_STEP;
 		if (val == 0)
 		{
 			g_TargetFeedRate = 100;
 		}
 		else
 		{
-			var current = g_TargetFeedRate != undefined ? g_TargetFeedRate : laststatus.machine.overrides.feedOverride;
+			const current = g_TargetFeedRate != undefined ? g_TargetFeedRate : laststatus.machine.overrides.feedOverride;
 			if (val > 0)
 			{
 				val = Math.ceil((val + current) / WHEEL_OVERRIDE_STEP) * WHEEL_OVERRIDE_STEP;
@@ -1845,14 +1512,14 @@ function PendantComHandler(data)
 	if (data.startsWith("SPEED:"))
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("#SPEED#"); }
-		var val = Number(data.substring(6)) * WHEEL_OVERRIDE_STEP;
+		let val = Number(data.substring(6)) * WHEEL_OVERRIDE_STEP;
 		if (val == 0)
 		{
 			g_TargetSpeedRate = 100;
 		}
 		else
 		{
-			var current = g_TargetSpeedRate != undefined ? g_TargetSpeedRate : laststatus.machine.overrides.spindleOverride;
+			const current = g_TargetSpeedRate != undefined ? g_TargetSpeedRate : laststatus.machine.overrides.spindleOverride;
 			if (val > 0)
 			{
 				val = Math.ceil((val + current) / WHEEL_OVERRIDE_STEP) * WHEEL_OVERRIDE_STEP;
@@ -1880,7 +1547,7 @@ function PendantComHandler(data)
 
 	if (data.startsWith("RUNMACRO:"))
 	{
-		var idx = Number(data.substring(9));
+		const idx = Number(data.substring(9));
 		if (COM_LOG_LEVEL >= 1) { console.log("#RUNMACRO#", idx); }
 		if (idx >= 1 && idx <= 7)
 		{
@@ -1902,7 +1569,7 @@ function SendPortMsg()
 		return;
 	}
 
-	var text = g_SerialQueue[0];
+	const text = g_SerialQueue[0];
 	g_SerialQueue.splice(0, 1);
 	g_PendantPort.write(text);
 	g_bSerialPending = true;
@@ -1938,22 +1605,14 @@ function WritePort(text)
 	}
 }
 
-// Executes a CONTROL macro by name (either G-code or Javascript)
+// Executes a Groove Control macro by name
 function ExecuteMacro(macroName)
 {
-	for (var i = 0; i < buttonsarray.length; i++)
+	for (let i = 0; i < buttonsarray.length; i++)
 	{
-		var button = buttonsarray[i];
-		if (button.title.replaceAll('{', '_').replaceAll('}', '_') == macroName)
+		if (buttonsarray[i].title == macroName)
 		{
-			if (button.codetype == "gcode")
-			{
-				sendGcode(button.gcode);
-			}
-			else if (button.codetype == "javascript" && !button.jsrunonstartup)
-			{
-				runJsMacro(i);
-			}
+			runMacro(i);
 			break;
 		}
 	}
@@ -1972,8 +1631,8 @@ function TryComHandler(data)
 {
 	if (data.startsWith("DANT:"))
 	{
-		var html = EscapeHtml(g_CurrentTryPort.path);
-		var ver = data.substring(5);
+		const html = EscapeHtml(g_CurrentTryPort.path);
+		const ver = data.substring(5);
 		if (ver != PENDANT_VERSION)
 		{
 			printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>Found pendant on port " + html + ", but it is version " + ver + " instead of " + PENDANT_VERSION + "</span>")
@@ -2003,11 +1662,7 @@ function TryComHandler(data)
 			});
 			socket.on('status', HandleStatus);
 			socket.on('queueCount', HandleQueueStatus);
-			socket._callbacks["$jobComplete"].splice(0,0, HandleJobComplete); // hack to inject our callback first to stop OpenBuilds from showing the job completed popup
-			if (GROOVE_CONTROL_VERSION < 1001)
-			{
-				socket.on('ok', HandleOk);
-			}
+			socket.on('jobComplete', HandleJobComplete);
 
 			g_CurrentTryPort = undefined;
 			g_CurrentTryParser = undefined;
@@ -2022,13 +1677,30 @@ function TryComHandler(data)
 	}
 }
 
+function ClosePort(port)
+{
+	let timeout;
+	function closePortInternal()
+	{
+		if (timeout != undefined)
+		{
+			port.close();
+			clearTimeout(timeout);
+			timeout = undefined;
+		}
+	}
+
+	timeout = setTimeout(closePortInternal, 500);
+	port.drain(closePortInternal);
+}
+
 // Cleans up the current connection attempt
 function CloseCurrentPort()
 {
 	if (g_CurrentTryPort)
 	{
 		if (COM_LOG_LEVEL >= 1) { console.log("No response from port ", g_CurrentTryPort.path); }
-		g_CurrentTryPort.drain(g_CurrentTryPort.close());
+		ClosePort(g_CurrentTryPort);
 		g_CurrentTryPort = undefined;
 		if (g_CurrentTryParser)
 		{
@@ -2061,7 +1733,7 @@ function TryNextPort()
 	}
 	else
 	{
-		var path = g_ComPorts[0];
+		const path = g_ComPorts[0];
 		g_ComPorts.splice(0, 1);
 
 		g_CurrentTryPort = new SerialPort({path: path, baudRate: PENDANT_BAUD_RATE});
@@ -2087,24 +1759,25 @@ function TryNextPort()
 	}
 }
 
+function ReloadHandler()
+{
+	DisconnectPendant();
+	return 100;
+}
+
 // Initiates the connection to the pendant
 window.ConnectPendant = function()
 {
 	if (!g_PendantPort)
 	{
-/*		var version = laststatus.driver.version.split('.')[2];
-		if (version == undefined || version < 371)
-		{
-			printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>The pendant requires OpenBuilds v1.0.371 or later</span>")
-			return;
-		}*/
+		addReloadHandler(ReloadHandler);
 		$('#ConnectPendant').addClass('disabled');
 		$('#DisconnectPendant').addClass('disabled');
 		printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>Looking for pendant...</span>")
 		SerialPort.list().then(function(ports)
 			{
 				g_ComPorts = ports.map((x) => x.path);
-				var lastPort = localStorage.getItem('PendantPort');
+				const lastPort = localStorage.getItem('PendantPort');
 				if (lastPort)
 				{
 					// sort so the lastPort is first in the list
@@ -2121,18 +1794,18 @@ window.DisconnectPendant = function()
 	if (g_PendantPort)
 	{
 		WritePort("BYE");
-		g_PendantPort.drain(g_PendantPort.close());
+		ClosePort(g_PendantPort);
 		g_PendantPort = undefined;
 		g_SerialQueue = [];
 		g_bSerialPending = false;
 		$('#ConnectPendant').removeClass('disabled');
+		removeReloadHandler(ReloadHandler);
 	}
 	$('#pendant > span.icon > span > svg > path').attr('fill', 'silver');
 	$('#DisconnectPendant').addClass('disabled');
 	socket.off('status', HandleStatus);
 	socket.off('queueCount', HandleQueueStatus);
 	socket.off('jobComplete', HandleJobComplete);
-	socket.off('ok', HandleOk);
 	socket.off('prbResult');
 }
 
@@ -2142,7 +1815,7 @@ window.DisconnectPendant = function()
 // timer to refresh the calibration graphics
 var g_CalibrationTimer;
 
-// last raw joystick values [0..1023]
+// last raw joystick values [0.JOYSTICK_RANGE-1]
 var g_RawJoyX;
 var g_RawJoyY;
 
@@ -2160,18 +1833,29 @@ var g_CalibrationStage;
 // Returns the calibration settings from the dialog for a specified axis (either 'X' or 'Y')
 function ParseJoystickSettings(axis)
 {
-	var min = $('#PendantJoyMin' + axis).val();
-	min = Math.min(Math.max(min, 0), 1023);
+	let flags = 0;
 
-	var max = $('#PendantJoyMax' + axis).val();
-	max = Math.min(Math.max(max, min), 1023);
+	if ($('#PendantSwapXY').prop('checked'))
+	{
+		flags += 2;
+	}
+	if ($('#PendantInvert' + axis).prop('checked'))
+	{
+		flags += 1;
+	}
 
-	var centerMin = $('#PendantJoyCenterMin' + axis).val();
-	var centerMax = $('#PendantJoyCenterMax' + axis).val();
+	let min = $('#PendantJoyMin' + axis).val();
+	min = Math.min(Math.max(min, 0), JOYSTICK_RANGE-1);
+
+	let max = $('#PendantJoyMax' + axis).val();
+	max = Math.min(Math.max(max, min), JOYSTICK_RANGE-1);
+
+	let centerMin = $('#PendantJoyCenterMin' + axis).val();
+	let centerMax = $('#PendantJoyCenterMax' + axis).val();
 	centerMin = Math.min(Math.max(centerMin, min), max);
 	centerMax = Math.min(Math.max(centerMax, centerMin), max);
 
-	return [min, max, centerMin, centerMax];
+	return [flags, min, centerMin, centerMax, max];
 }
 
 // Reads settings from the dialog input fields
@@ -2179,6 +1863,39 @@ window.RefreshJoystickSettings = function()
 {
 	g_JoySetX = ParseJoystickSettings('X');
 	g_JoySetY = ParseJoystickSettings('Y');
+}
+
+window.PendantSwapXY = function()
+{
+	$('#PendantJoyMinX').val(g_JoySetY[1]);
+	$('#PendantJoyMaxX').val(g_JoySetY[4]);
+	$('#PendantJoyCenterMinX').val(g_JoySetY[2]);
+	$('#PendantJoyCenterMaxX').val(g_JoySetY[3]);
+	$('#PendantJoyMinY').val(g_JoySetX[1]);
+	$('#PendantJoyMaxY').val(g_JoySetX[4]);
+	$('#PendantJoyCenterMinY').val(g_JoySetX[2]);
+	$('#PendantJoyCenterMaxY').val(g_JoySetX[3]);
+	$('#PendantInvertX').prop('checked', (g_JoySetY[0]&1) == 1);
+	$('#PendantInvertY').prop('checked', (g_JoySetX[0]&1) == 1);
+	RefreshJoystickSettings();
+}
+
+window.PendantInvertX = function()
+{
+	$('#PendantJoyMinX').val(JOYSTICK_RANGE - 1 - g_JoySetX[4]);
+	$('#PendantJoyMaxX').val(JOYSTICK_RANGE - 1 - g_JoySetX[1]);
+	$('#PendantJoyCenterMinX').val(JOYSTICK_RANGE - 1 - g_JoySetX[3]);
+	$('#PendantJoyCenterMaxX').val(JOYSTICK_RANGE - 1 - g_JoySetX[2]);
+	RefreshJoystickSettings();
+}
+
+window.PendantInvertY = function()
+{
+	$('#PendantJoyMinY').val(JOYSTICK_RANGE - 1 - g_JoySetY[4]);
+	$('#PendantJoyMaxY').val(JOYSTICK_RANGE - 1 - g_JoySetY[1]);
+	$('#PendantJoyCenterMinY').val(JOYSTICK_RANGE - 1 - g_JoySetY[3]);
+	$('#PendantJoyCenterMaxY').val(JOYSTICK_RANGE - 1 - g_JoySetY[2]);
+	RefreshJoystickSettings();
 }
 
 // Starts reading the joystick from the pendant and update the graphics
@@ -2192,29 +1909,30 @@ function StartJoystick()
 	const Scale = 100;
 	const MarkerSize = 5;
 
-	var calibrateCtx = document.getElementById('PendantCalCanvas').getContext("2d");
+	let calibrateCtx = document.getElementById('PendantCalCanvas').getContext("2d");
 	calibrateCtx.lineWidth = 2;
+	calibrateCtx.strokeStyle = "#000000";
 	calibrateCtx.beginPath();
 	calibrateCtx.rect(centerX - Scale - MarkerSize, centerY - Scale - MarkerSize, (Scale+MarkerSize)*2 + 2, (Scale+MarkerSize)*2 + 2);
 	calibrateCtx.stroke();
 
-	var calibrateCoords = document.getElementById('PendantCalCoords');
-	calibrateCoords.innerHTML = ""
+	let calibrateCoords = document.getElementById('PendantCalCoords');
+	calibrateCoords.innerHTML = "X: " + JOYSTICK_HALF + ", Y: " + JOYSTICK_HALF;
 
 	g_CalibrationTimer = setInterval(function()
 	{
 		calibrateCtx.clearRect(centerX - Scale - MarkerSize + 1, centerY - Scale - MarkerSize + 1, (Scale+MarkerSize)*2, (Scale+MarkerSize)*2);
 
-		var setX = g_CalibrationStage != undefined ? g_JoyCalX : g_JoySetX;
-		var setY = g_CalibrationStage != undefined ? g_JoyCalY : g_JoySetY;
+		const setX = g_CalibrationStage != undefined ? g_JoyCalX : g_JoySetX;
+		const setY = g_CalibrationStage != undefined ? g_JoyCalY : g_JoySetY;
 
 		calibrateCtx.lineWidth = 1;
-		if (setX[0] <= setX[1])
+		if (setX[1] <= setX[4])
 		{
-			var x1 = centerX + ((setX[0]-512)*Scale)/512 + 1;
-			var x2 = centerX + ((setX[1]-512)*Scale)/512 + 1;
-			var y1 = centerY - ((setY[0]-512)*Scale)/512 + 1;
-			var y2 = centerY - ((setY[1]-512)*Scale)/512 + 1;
+			const x1 = centerX + ((setX[1]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const x2 = centerX + ((setX[4]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y1 = centerY - ((setY[1]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y2 = centerY - ((setY[4]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
 			calibrateCtx.beginPath();
 			calibrateCtx.strokeStyle = "#00BF00";
 			calibrateCtx.rect(x1, y1, x2-x1, y2-y1);
@@ -2223,10 +1941,10 @@ function StartJoystick()
 
 		if (setX[2] <= setX[3])
 		{
-			var x1 = centerX + ((setX[2]-512)*Scale)/512 + 1;
-			var x2 = centerX + ((setX[3]-512)*Scale)/512 + 1;
-			var y1 = centerY - ((setY[2]-512)*Scale)/512 + 1;
-			var y2 = centerY - ((setY[3]-512)*Scale)/512 + 1;
+			const x1 = centerX + ((setX[2]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const x2 = centerX + ((setX[3]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y1 = centerY - ((setY[2]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y2 = centerY - ((setY[3]-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
 
 			calibrateCtx.beginPath();
 			calibrateCtx.strokeStyle = "#BF0000";
@@ -2237,8 +1955,8 @@ function StartJoystick()
 		if (g_RawJoyX != undefined && g_RawJoyY != undefined)
 		{
 			calibrateCoords.innerHTML = "X: " + g_RawJoyX + ", Y: " + g_RawJoyY;
-			var x = centerX + ((g_RawJoyX-512)*Scale)/512 + 1;
-			var y = centerY - ((g_RawJoyY-512)*Scale)/512 + 1;
+			const x = centerX + ((g_RawJoyX-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
+			const y = centerY - ((g_RawJoyY-JOYSTICK_HALF)*Scale)/JOYSTICK_HALF + 1;
 			calibrateCtx.lineWidth = 2;
 			calibrateCtx.beginPath();
 			calibrateCtx.strokeStyle = "#000000";
@@ -2273,9 +1991,12 @@ window.StartCalibration = function()
 	$('#PendantCalibrate').hide();
 	$('#PendantCalibrateCancel').show();
 	WritePort("CAL:STARTC");
-	g_JoyCalX = [1024, -1, 1024, -1];
-	g_JoyCalY = [1024, -1, 1024, -1];
+	g_JoyCalX = [g_JoySetX[0], JOYSTICK_RANGE-1, JOYSTICK_RANGE-1, -1, -1];
+	g_JoyCalY = [g_JoySetY[0], JOYSTICK_RANGE-1, JOYSTICK_RANGE-1, -1, -1];
 	SetCalibrationStage(0);
+	$('#PendantSwapXY').prop('disabled', true);
+	$('#PendantInvertX').prop('disabled', true);
+	$('#PendantInvertY').prop('disabled', true);
 }
 
 // Cancels the calibration process. external is true if the request comes from the pendant
@@ -2292,6 +2013,9 @@ window.CancelCalibration = function(external)
 			WritePort("CAL:STOPC"); // no need to stop the pendant if the request came from it
 		}
 	}
+	$('#PendantSwapXY').prop('disabled', false);
+	$('#PendantInvertX').prop('disabled', false);
+	$('#PendantInvertY').prop('disabled', false);
 }
 
 // Sets the current calibration stage: 0 - detect range, 1..8 - detect cener, 9 - completes the calibration
@@ -2321,20 +2045,20 @@ function SetCalibrationStage(stage)
 		g_CalibrationStage = undefined;
 
 		g_JoySetX = g_JoyCalX;
-		$('#PendantJoyMinX').val(g_JoyCalX[0]);
-		$('#PendantJoyMaxX').val(g_JoyCalX[1]);
-		var centerMin = Math.floor((g_JoyCalX[0]*1 + g_JoyCalX[2]*9) / 10);
-		var centerMax = Math.ceil((g_JoyCalX[1]*1 + g_JoyCalX[3]*9) / 10);
+		$('#PendantJoyMinX').val(g_JoyCalX[1]);
+		$('#PendantJoyMaxX').val(g_JoyCalX[4]);
+		let centerMin = Math.floor((g_JoyCalX[1]*1 + g_JoyCalX[2]*9) / 10);
+		let centerMax = Math.ceil((g_JoyCalX[4]*1 + g_JoyCalX[3]*9) / 10);
 		g_JoySetX[2] = centerMin;
 		g_JoySetX[3] = centerMax;
 		$('#PendantJoyCenterMinX').val(centerMin);
 		$('#PendantJoyCenterMaxX').val(centerMax);
 
 		g_JoySetY = g_JoyCalY;
-		$('#PendantJoyMinY').val(g_JoyCalY[0]);
-		$('#PendantJoyMaxY').val(g_JoyCalY[1]);
-		var centerMin = Math.floor((g_JoyCalY[0]*1 + g_JoyCalY[2]*9) / 10);
-		var centerMax = Math.ceil((g_JoyCalY[1]*1 + g_JoyCalY[3]*9) / 10);
+		$('#PendantJoyMinY').val(g_JoyCalY[1]);
+		$('#PendantJoyMaxY').val(g_JoyCalY[4]);
+		centerMin = Math.floor((g_JoyCalY[1]*1 + g_JoyCalY[2]*9) / 10);
+		centerMax = Math.ceil((g_JoyCalY[4]*1 + g_JoyCalY[3]*9) / 10);
 		g_JoySetY[2] = centerMin;
 		g_JoySetY[3] = centerMax;
 		$('#PendantJoyCenterMinY').val(centerMin);
@@ -2347,10 +2071,10 @@ function UpdateCalibration()
 {
 	if (g_CalibrationStage == 0)
 	{
-		g_JoyCalX[0] = Math.min(g_JoyCalX[0], g_RawJoyX);
-		g_JoyCalX[1] = Math.max(g_JoyCalX[1], g_RawJoyX);
-		g_JoyCalY[0] = Math.min(g_JoyCalY[0], g_RawJoyY);
-		g_JoyCalY[1] = Math.max(g_JoyCalY[1], g_RawJoyY);
+		g_JoyCalX[1] = Math.min(g_JoyCalX[1], g_RawJoyX);
+		g_JoyCalX[4] = Math.max(g_JoyCalX[4], g_RawJoyX);
+		g_JoyCalY[1] = Math.min(g_JoyCalY[1], g_RawJoyY);
+		g_JoyCalY[4] = Math.max(g_JoyCalY[4], g_RawJoyY);
 	}
 }
 
@@ -2362,493 +2086,569 @@ window.g_bZThicknessValid = false; // if the probe thickness value was modified
 
 // HTML for the body of the settings dialog
 // Note: intially this was wrapped in a form, however a button in the form causes the app to reset. Seems to work without a form anyway
-const g_SettingsContent = `
+const g_SettingsContent = `<div style="height:530px;">
 <ul data-role="tabs" data-expand="true">
-  <li onclick="SelectSettingsTab(0);"><a id="PendantTab1" href="#">Main Settings</a></li>
-  <li onclick="SelectSettingsTab(1);"><a id="PendantTab2" href="#">Z Probe</a></li>
-  <li onclick="SelectSettingsTab(2);"><a id="PendantTab3" href="#">Tool Probe</a></li>
-  <li onclick="SelectSettingsTab(3);"><a id="PendantTab4" href="#">Macros</a></li>
-  <li onclick="SelectSettingsTab(4);"><a id="PendantTab5" href="#">Calibrate Joystick</a></li>
+  <li onclick="SelectSettingsTab('main');"><a id="PendantTabMain" href="#">Main Settings</a></li>
+  <li onclick="SelectSettingsTab('limits');"><a id="PendantTabLimits" href="#">Limits</a></li>
+  <li onclick="SelectSettingsTab('zprobe');"><a id="PendantTabZProbe" href="#">Z Probe</a></li>
+  <li onclick="SelectSettingsTab('toolprobe');"><a id="PendantTabToolProbe" href="#">Tool Probe</a></li>
+  <li onclick="SelectSettingsTab('macros');"><a id="PendantTabMacros" href="#">Macros</a></li>
+  <li onclick="SelectSettingsTab('calibrate');"><a id="PendantTabCalibrate" href="#">Calibrate Joystick</a></li>
 </ul>
-<div id="PendantTab11" class="row mt-3">
-  <label class="cell-sm-4 pt-1" title="Check if you want the pendant to be connected on startup">Connect Automatically</label>
-  <div class="cell-sm-6">
-    <input id="PendantAutoConnect" type="checkbox" data-role="checkbox" data-style="2" checked />
+<div id="PendantTabMainContent">
+  <div class="row mt-1">
+    <label class="cell-sm-4 pt-1">Connect Automatically <span class="far fa-question-circle ml-1"
+      title="Check if you want the pendant to be connected on startup"></span></label>
+    <div class="cell-sm-6">
+      <input id="PendantAutoConnect" type="checkbox" data-role="checkbox" data-style="2" checked />
+    </div>
   </div>
-</div>
 
-<div id="PendantTab12" class="row mb-2">
-  <label class="cell-sm-4 pt-1" title="Enter text to display on the pendant boot screen.
-This setting can only be edited while the pendant is connected.">Pendant Name (up to 18 chars)</label>
-  <div class="cell-sm-6">
-    <input id="PendantName" data-role="input" data-clear-button="false" data-editable="true" />
+  <div class="row mb-2">
+    <label class="cell-sm-4 pt-1">Pendant Name (up to 18 chars) <span class="far fa-question-circle ml-1" style="position:absolute; top:6px; right:4px;"
+      title="Enter text to display on the pendant boot screen (up to 18 characters).
+This setting can only be edited while the pendant is connected"></span></label>
+    <div class="cell-sm-6">
+      <input id="PendantName" data-role="input" data-clear-button="false" data-editable="true" />
+    </div>
   </div>
-</div>
-<div id="PendantTab13" class="row mb-2">
-  <label class="cell-sm-4 pt-1" title="Select the units for the coordinates on the pendant display">Display Units</label>
-  <div class="cell-sm-6">
-    <select id="PendantDisplayUnits" data-role="select" data-clear-button="false" data-filter="false" onchange="if (g_SettingsTabIndex == 0) { SelectSettingsTab(0); }">
-      <option value="mm">mm</option>
-      <option value="inches">inches</option>
-    </select>
+  <div class="row mb-2">
+    <label class="cell-sm-4 pt-1">Display Units <span class="far fa-question-circle ml-1"
+      title="Select the units for the coordinates on the pendant display"></span></label>
+    <div class="cell-sm-6">
+      <select id="PendantDisplayUnits" data-role="select" data-clear-button="false" data-filter="false" onchange="if (g_SettingsTabIndex == 'main') { SelectSettingsTab('main'); }">
+        <option value="mm">mm</option>
+        <option value="inches">inches</option>
+      </select>
+    </div>
   </div>
-</div>
 
-<div id="PendantTab14" class="row mb-2">
-  <label class="cell-sm-4 pt-1" title="Type up to 5 values for the jog distance for each click of the wheel">Wheel Click Steps</label>
-  <div class="cell-sm-6">
-    <input id="PendantWheelStepsMm" data-role="input" data-clear-button="false" data-append="mm/click" data-editable="true" />
+  <div id="PendantStepsMm" class="row mb-2">
+    <label class="cell-sm-4 pt-1">Wheel Click Steps <span class="far fa-question-circle ml-1"
+      title="Type up to 5 values for the jog distance for each click of the wheel"></span></label>
+    <div class="cell-sm-6">
+      <input id="PendantWheelStepsMm" data-role="input" data-clear-button="false" data-append="mm/click" data-editable="true" />
+    </div>
   </div>
-</div>
-
-<div id="PendantTab15" class="row mb-2">
-  <label class="cell-sm-4 pt-1" title="Type up to 5 values for the jog distance for each click of the wheel">Wheel Click Steps</label>
-  <div class="cell-sm-6">
-    <input id="PendantWheelStepsIn" data-role="input" data-clear-button="false" data-append="inches/click" data-editable="true" />
+  
+  <div id="PendantStepsIn" class="row mb-2">
+    <label class="cell-sm-4 pt-1">Wheel Click Steps <span class="far fa-question-circle ml-1"
+      title="Type up to 5 values for the jog distance for each click of the wheel"></span></label>
+    <div class="cell-sm-6">
+      <input id="PendantWheelStepsIn" data-role="input" data-clear-button="false" data-append="inches/click" data-editable="true" />
+    </div>
   </div>
-</div>
 
-<div id="PendantTab16" class="row">
-  <label class="cell-sm-4" title="Check if you want the spindle to automatically stop when a job is paused.
+  <div class="row">
+    <label class="cell-sm-4">Show 4th Axis</label>
+    <div class="cell-sm-6">
+      <input id="PendantShow4Axis" type="checkbox" data-role="checkbox" data-style="2" onclick="if (g_SettingsTabIndex == 'main') { SelectSettingsTab('main'); }" checked />
+    </div>
+  </div>
+
+  <div id="PendantStepsDeg" class="row mb-2">
+    <label class="cell-sm-4 pt-1">Wheel Click Steps (A axis)<span class="far fa-question-circle ml-1"
+      title="Type up to 5 values for the jog angle for each click of the wheel"></span></label>
+    <div class="cell-sm-6">
+      <input id="PendantWheelStepsDeg" data-role="input" data-clear-button="false" data-append="degrees/click" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row">
+    <label class="cell-sm-4">Stop Spindle on Pause <span class="far fa-question-circle ml-1"
+      title="Check if you want the spindle to automatically stop when a job is paused.
 This is done by triggering the door event. Resuming the job will automatically start the spindle, wait 4 seconds, then resume the motion.
-If unchecked, you can still stop the spindle from the pendant using the RPM0 button.">Stop Spindle on Pause</label>
-  <div class="cell-sm-6">
-    <input id="PendantPauseSpindle" type="checkbox" data-role="checkbox" data-style="2" checked />
-  </div>
-</div>
-
-<div id="PendantTab17" class="row mb-2">
-  <label class="cell-sm-4 pt-1" title="Add up to 3 safety checks that you need to confirm before running a job.
-The names are separated by |. Each name is up to 16 characters">Job Checklist</label>
-  <div class="cell-sm-6">
-    <input id="PendantJobChecklist" data-role="input" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab18" class="row mb-2 pt-1 border-top bd-gray">
-  <div class="cell-sm-4">
-    <input id="PendantSafeLimits" type="checkbox" data-role="checkbox" data-style="2" data-caption="Enable Safe Jogging Area" checked onchange="if (g_SettingsTabIndex == 0) { SelectSettingsTab(0); }"/>
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantSystemLimits" type="checkbox" data-role="checkbox" data-style="2" data-caption="Use System Limits" checked onchange="if (g_SettingsTabIndex == 0) { SelectSettingsTab(0); }"/>
-  </div>
-</div>
-
-<div id="PendantTab19" class="row mb-2">
-  <div class="cell-sm-2">
-    <button id="PendantResetSafeLimits" class="button" onclick="ResetSafeLimits();" title="Reset to the default size based on the Grbl settings.
-The machine needs to be connected">Reset</button>
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantMinX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min X" data-append="mm" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantMaxX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max X" data-append="mm" data-editable="true" />
-  </div>
-</div>
-<div id="PendantTab110" class="row mb-2">
-  <label class="cell-sm-2"></label>
-  <div class="cell-sm-4">
-    <input id="PendantMinY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min Y" data-append="mm" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantMaxY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max Y" data-append="mm" data-editable="true" />
-  </div>
-</div>
-<div id="PendantTab111" class="row mb-2">
-  <label class="cell-sm-2"></label>
-  <div class="cell-sm-4">
-    <input id="PendantMinZ" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min Z" data-append="mm" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantMaxZ" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max Z" data-append="mm" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab21" class="row  mt-3 mb-2">
-  <label class="cell-sm-3 pt-1">Z Probe Sequence</label>
-  <div class="cell-sm-4">
-  <select id="PendantZStyle" data-role="select" data-clear-button="false" data-filter="false" onchange="if (g_SettingsTabIndex == 1) { SelectSettingsTab(1); }">
-    <option value="single">Single Pass</option>
-    <option value="dual">Dual Pass</option>
-    <option value="default">Use default dialog</option>
-  </select>
-  </div>
-</div>
-
-<div id="PendantTab22" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Percentage of the rapid Z speed to use when Z Down button is pressed.
-Z Up always moves at full speed">Down Jog Speed</label>
-  <div class="cell-sm-4">
-    <input id="PendantZDown" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-append="%" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab23" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Percentage of the rapid XY speed to use when nudging the XY position">XY Nudge Speed</label>
-  <div class="cell-sm-4">
-    <input id="PendantXYNudge" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-append="%" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab24" class="row mb-2">
-  <label class="cell-sm-3 pt-1">Plate Thickness</label>
-  <div class="cell-sm-4">
-    <input id="PendantZThickness" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-append="mm" data-editable="true" onchange="g_bZThicknessValid = true; $('#PendantResetZThickness').prop('disabled', false);" />
-  </div>
-  <div class="cell-sm-4">
-    <button id="PendantResetZThickness" class="button" onclick="g_bZThicknessValid = false; $('#PendantZThickness').val(localStorage.getItem('z0platethickness')); $('#PendantResetZThickness').prop('disabled', true);" title="Reset to the default value from OpenBuilds">Reset</button>
-  </div>
-</div>
-
-<div id="PendantTab25" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Check this to use the Z value from the probe contact instead of the position after the probing completes.
-They can differ by 0.1-0.2mm as the machine doesn't stop moving immediately on contact." >Use Exact Probe Result</label>
-  <div class="cell-sm-4">
-    <input id="PendantUseProbe" type="checkbox" data-role="checkbox" data-style="2" checked />
-  </div>
-</div>
-
-<div id="PendantTab26" class="row mb-2 pt-1 border-top bd-gray">
-  <label class="cell-sm-6">First Pass</label>
-</div>
-
-<div id="PendantTab27" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Initial movement to locate the Z probe">Seek</label>
-  <div class="cell-sm-4">
-    <input id="PendantZSeek1T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantZSeek1F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab28" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Retraction after the Z probe was touched.
-Use short distance and slower speed if there is a second pass">Retract</label>
-  <div class="cell-sm-4">
-    <input id="PendantZRetract1T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantZRetract1F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab29" class="row mb-2 pt-1 border-top bd-gray">
-  <label class="cell-sm-6">Second Pass</label>
-</div>
-
-<div id="PendantTab210" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Second movement to locate the Z probe. Needs to be larger than the Retract from the first pass.
-Use shorter distance and slower speed than the first pass for better accuracy">Seek</label>
-  <div class="cell-sm-4">
-    <input id="PendantZSeek2T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantZSeek2F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab211" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Retraction after the Z probe was touched">Retract</label>
-  <div class="cell-sm-4">
-    <input id="PendantZRetract2T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantZRetract2F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab31" class="row mt-3 mb-2">
-  <label class="cell-sm-3 pt-1">Tool Probe Sequence</label>
-  <div class="cell-sm-4">
-  <select id="PendantToolStyle" data-role="select" data-clear-button="false" data-filter="false" onchange="if (g_SettingsTabIndex == 2) { SelectSettingsTab(2); }">
-    <option value="disable">Disabled</option>
-    <option value="single">Single Pass</option>
-    <option value="dual">Dual Pass</option>
-  </select>
-  </div>
-</div>
-
-<div id="PendantTab32" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Percentage of the rapid Z speed to use when Z Down button is pressed.
-Z Up always moves at full speed">Down Jog Speed</label>
-  <div class="cell-sm-4">
-   <input id="PendantToolDown" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-append="%" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab33" class="row mb-2 mt-2">
-  <label class="cell-sm-3 pt-1" title="XY location of the tool probe in machine coordinates, and a safe Z above it">Probe Location</label>
-  <div class="cell-sm-3">
-    <input id="PendantToolX" type="number" style="text-align:right;" data-role="input" data-prepend="X" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-3">
-    <input id="PendantToolY" type="number" style="text-align:right;" data-role="input" data-prepend="Y" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-3">
-    <input id="PendantToolZ" type="number" style="text-align:right;" data-role="input" data-prepend="Z" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab34" class="row mb-2 mt-2">
-  <label class="cell-sm-3 pt-1" title="XY randomization to reduce wear to the probe surface">Randomize Location</label>
-  <div class="cell-sm-3">
-    <input id="PendantToolRandomXY" type="number" style="text-align:right;" data-role="input" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab35" class="row mb-2 pt-1 border-top bd-gray">
-  <label class="cell-sm-6">First Pass</label>
-</div>
-
-<div id="PendantTab36" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Initial movement to measure the tool">Seek</label>
-  <div class="cell-sm-4">
-    <input id="PendantToolSeek1T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantToolSeek1F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab37" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Retraction after the tool probe was touched.
-Use short distance and slower speed if there is a second pass">Retract</label>
-  <div class="cell-sm-4">
-    <input id="PendantToolRetract1T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantToolRetract1F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab38" class="row mb-2 pt-1 border-top bd-gray">
-  <label class="cell-sm-6">Second Pass</label>
-</div>
-
-<div id="PendantTab39" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Second movement to measure the tool. Needs to be larger than the Retract from the first pass.
-Use shorter distance and slower speed than the first pass for better accuracy">Seek</label>
-  <div class="cell-sm-4">
-    <input id="PendantToolSeek2T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantToolSeek2F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<div id="PendantTab40" class="row mb-2">
-  <label class="cell-sm-3 pt-1" title="Retraction after the tool probe was touched">Retract</label>
-  <div class="cell-sm-4">
-    <input id="PendantToolRetract2T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-4">
-    <input id="PendantToolRetract2F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
-  </div>
-</div>
-
-<p id="PendantTab41" class="small mb-4">Select up to 7 of the existing OpenBuilds CONTROL macros to activate from the pendant.
-Enter the macro name in the first column. In the second column you can enter a display name to show on the pendant screen. It can be up to 8 characters long.<br>
-Check the Hold box to require the button to be pressed for 1 second (prevents accidental activation).</p>
-
-<div id="PendantTab42" class="row mb-2">
-  <div class="cell-sm-5">
-    <input id="PendantMacroText1" data-role="input" data-prepend="#1" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-5">
-    <input id="PendantMacroLabel1" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-1">
-    <input id="PendantMacroHold1" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
-  </div>
-</div>
-
-<div id="PendantTab43" class="row mb-2">
-  <div class="cell-sm-5">
-    <input id="PendantMacroText2" data-role="input" data-prepend="#2" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-5">
-    <input id="PendantMacroLabel2" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-1">
-    <input id="PendantMacroHold2" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
-  </div>
-</div>
-
-<div id="PendantTab44" class="row mb-2">
-  <div class="cell-sm-5">
-    <input id="PendantMacroText3" data-role="input" data-prepend="#3" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-5">
-    <input id="PendantMacroLabel3" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-1">
-    <input id="PendantMacroHold3" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
-  </div>
-</div>
-
-<div id="PendantTab45" class="row mb-2">
-  <div class="cell-sm-5">
-    <input id="PendantMacroText4" data-role="input" data-prepend="#4" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-5">
-    <input id="PendantMacroLabel4" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-1">
-    <input id="PendantMacroHold4" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
-  </div>
-</div>
-
-<div id="PendantTab46" class="row mb-2">
-  <div class="cell-sm-5">
-    <input id="PendantMacroText5" data-role="input" data-prepend="#5" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-5">
-    <input id="PendantMacroLabel5" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-1">
-    <input id="PendantMacroHold5" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
-  </div>
-</div>
-
-<div id="PendantTab47" class="row mb-2">
-  <div class="cell-sm-5">
-    <input id="PendantMacroText6" data-role="input" data-prepend="#6" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-5">
-    <input id="PendantMacroLabel6" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-1">
-    <input id="PendantMacroHold6" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
-  </div>
-</div>
-
-<div id="PendantTab48" class="row mb-2">
-  <div class="cell-sm-5">
-    <input id="PendantMacroText7" data-role="input" data-prepend="#7" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-5">
-    <input id="PendantMacroLabel7" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
-  </div>
-  <div class="cell-sm-1">
-    <input id="PendantMacroHold7" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
-  </div>
-</div>
-
-<p id="PendantTab51" class="small mb-4">Move the joystick on the pendant to verify it is connected. Press the Start Calibration
-button to begin the calibration process, which will determine the range of motion and the center zone for each axis.
-You can also enter the values manually.</p>
-
-<div id="PendantTab52" class="row mb-3 mt-5">
-  <div class="cell-sm-4">
-    <canvas id="PendantCalCanvas" width="220" height="220" />
-    <br/>
-    <p id="PendantCalCoords">X:1023, Y:1023</p>
-  </div>
-  <div class="cell-sm-4">
-    <button id="PendantCalibrate" class="button success" onclick="StartCalibration();">Start Calibration</button>
-    <p id="PendantCalText"></p>
-    <br>
-    <button id="PendantCalibrateCancel" class="button" onclick="CancelCalibration(false);">Cancel Calibration</button>
-  </div>
-</div>
-
-<div id="PendantTab53" class="row pt-1 border-top bd-gray">
-  <div class="cell-sm-6 border-right bd-gray">
-    <div class="row mb-2">
-      <label class="cell-sm-6" title="The min and max value that the joystick can reach">Joystick Range</label>
-    </div>
-
-    <div class="row mb-2">
-      <div class="cell-sm-6">
-        <input id="PendantJoyMinX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min X" data-editable="true" onchange="RefreshJoystickSettings();"/>
-      </div>
-      <div class="cell-sm-6">
-        <input id="PendantJoyMaxX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max X" data-editable="true" onchange="RefreshJoystickSettings();"/>
-      </div>
-    </div>
-
-    <div class="row mb-2">
-      <div class="cell-sm-6">
-        <input id="PendantJoyMinY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min Y" data-editable="true" onchange="RefreshJoystickSettings();"/>
-      </div>
-      <div class="cell-sm-6">
-        <input id="PendantJoyMaxY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max Y" data-editable="true" onchange="RefreshJoystickSettings();"/>
-      </div>
+If unchecked, you can still stop the spindle from the pendant using the RPM0 button"></span></label>
+    <div class="cell-sm-6">
+      <input id="PendantPauseSpindle" type="checkbox" data-role="checkbox" data-style="2" checked />
     </div>
   </div>
 
-  <div class="cell-sm-6">
-    <div class="row mb-2">
-      <label class="cell-sm-6" title="The size of the center zone. When the curor is inside the zone, the joystick is considered to be released.
-The calibration process uses a conservative estimate. If your joystick is more accurate, you can manually reduce the size of the center zone">Center Zone</label>
+  <div class="row mb-2">
+    <label class="cell-sm-4 pt-1">Job Checklist <span class="far fa-question-circle ml-1"
+      title="Add up to 3 safety checks that you need to confirm before running a job.
+The names are separated by |. Each name is up to 16 characters"></span></label>
+    <div class="cell-sm-6">
+      <input id="PendantJobChecklist" data-role="input" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+</div>
+
+<div id="PendantTabLimitsContent">
+  <div class="row mb-3 mt-2">
+    <label class="cell-sm-3 pt-1">Safe Jogging Area <span class="far fa-question-circle ml-1"
+      title="You can set a safe area that will limit the jogging moves from the pendant"></span></label>
+    <div class="cell-sm-5">
+      <select id="PendantSafeLimits" data-role="select" data-clear-button="false" data-filter="false" onchange="if (g_SettingsTabIndex == 'limits') { SelectSettingsTab('limits'); }">
+        <option value="grbl">Use Grbl Settings</option>
+        <option value="custom">Custom</option>
+        <option value="">Disabled</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="row mb-2">
+    <div class="cell-sm-4">
+      <input id="PendantMinX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min X" data-append="mm" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantMaxX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max X" data-append="mm" data-editable="true" />
+    </div>
+  </div>
+  <div class="row mb-2">
+    <div class="cell-sm-4">
+      <input id="PendantMinY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min Y" data-append="mm" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantMaxY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max Y" data-append="mm" data-editable="true" />
+    </div>
+  </div>
+  <div class="row mb-2">
+    <div class="cell-sm-4">
+      <input id="PendantMinZ" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min Z" data-append="mm" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantMaxZ" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max Z" data-append="mm" data-editable="true" />
+    </div>
+  </div>
+  <div class="row mb-2" id="PendantMinMaxA">
+    <div class="cell-sm-4">
+      <input id="PendantMinA" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min A" data-append="mm" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantMaxA" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max A" data-append="mm" data-editable="true" />
+    </div>
+  </div>
+  <div class="row mb-2">
+    <div class="cell-sm-2">
+      <button id="PendantResetSafeLimits" class="button" onclick="ResetSafeLimits();" title="Fills in the default values from the current Grbl settings. You can tweak them afterwards.
+The machine needs to be connected">Update From Grbl</button>
+    </div>
+  </div>
+</div>
+
+<div id="PendantTabZProbeContent">
+  <div class="row  mt-3 mb-2">
+    <label class="cell-sm-3 pt-1">Z Probe Sequence</label>
+    <div class="cell-sm-4">
+    <select id="PendantZStyle" data-role="select" data-clear-button="false" data-filter="false" onchange="if (g_SettingsTabIndex == 'zprobe') { SelectSettingsTab('zprobe'); }">
+      <option value="single">Single Pass</option>
+      <option value="dual">Dual Pass</option>
+      <option value="default">Use default dialog</option>
+    </select>
+    </div>
+  </div>
+
+  <div class="row mb-2">
+    <label class="cell-sm-3 pt-1">Down Jog Speed <span class="far fa-question-circle ml-1"
+      title="Percentage of the rapid Z speed to use when Z Down button is pressed.
+Z Up always moves at full speed"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantZDown" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-append="%" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2">
+    <label class="cell-sm-3 pt-1">XY Nudge Speed <span class="far fa-question-circle ml-1"
+      title="Percentage of the rapid XY speed to use when nudging the XY position"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantXYNudge" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-append="%" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 pendant-z-single">
+    <label class="cell-sm-3 pt-1">Plate Thickness</label>
+    <div class="cell-sm-4">
+      <input id="PendantZThickness" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-append="mm" data-editable="true" onchange="g_bZThicknessValid = true; $('#PendantResetZThickness').prop('disabled', false);" />
+    </div>
+    <div class="cell-sm-4">
+      <button id="PendantResetZThickness" class="button" onclick="g_bZThicknessValid = false; $('#PendantZThickness').val(localStorage.getItem('z0platethickness')); $('#PendantResetZThickness').prop('disabled', true);" title="Reset to the default value from Groove Control">Reset</button>
+    </div>
+  </div>
+
+  <div class="row mb-2 pendant-z-single">
+    <label class="cell-sm-3 pt-1">Use Exact Probe Result <span class="far fa-question-circle ml-1" style="position:absolute; top:6px; right:-2px;"
+      title="Check this to use the Z value from the probe contact instead of the position after the probing completes.
+They can differ by 0.1-0.2mm as the machine doesn't stop moving immediately on contact"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantUseProbe" type="checkbox" data-role="checkbox" data-style="2" checked />
+    </div>
+  </div>
+
+  <div class="row mb-2 pt-1 border-top bd-gray pendant-z-dual">
+    <label class="cell-sm-6">First Pass</label>
+  </div>
+
+  <div class="row mb-2 pendant-z-single">
+    <label class="cell-sm-3 pt-1">Seek <span class="far fa-question-circle ml-1"
+      title="Initial movement to locate the Z probe"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantZSeek1T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantZSeek1F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 pendant-z-single">
+    <label class="cell-sm-3 pt-1">Retract <span class="far fa-question-circle ml-1"
+      title="Retraction after the Z probe was touched.
+Use short distance and slower speed if there is a second pass"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantZRetract1T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantZRetract1F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 pt-1 border-top bd-gray pendant-z-dual">
+    <label class="cell-sm-6">Second Pass</label>
+  </div>
+
+  <div class="row mb-2 pendant-z-dual">
+    <label class="cell-sm-3 pt-1">Seek <span class="far fa-question-circle ml-1"
+      title="Second movement to locate the Z probe. Needs to be larger than the Retract from the first pass.
+Use shorter distance and slower speed than the first pass for better accuracy"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantZSeek2T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantZSeek2F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 pendant-z-dual">
+    <label class="cell-sm-3 pt-1">Retract <span class="far fa-question-circle ml-1"
+      title="Retraction after the Z probe was touched"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantZRetract2T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantZRetract2F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+</div>
+
+<div id="PendantTabToolProbeContent">
+  <div class="row mt-3 mb-2">
+    <label class="cell-sm-3 pt-1">Tool Probe Sequence</label>
+    <div class="cell-sm-4">
+    <select id="PendantToolStyle" data-role="select" data-clear-button="false" data-filter="false" onchange="if (g_SettingsTabIndex == 'toolprobe') { SelectSettingsTab('toolprobe'); }">
+      <option value="disable">Disabled</option>
+      <option value="single">Single Pass</option>
+      <option value="dual">Dual Pass</option>
+    </select>
+    </div>
+  </div>
+
+  <div class="row mb-2 pendant-tool-single">
+    <label class="cell-sm-3 pt-1">Down Jog Speed <span class="far fa-question-circle ml-1"
+      title="Percentage of the rapid Z speed to use when Z Down button is pressed.
+Z Up always moves at full speed"></span></label>
+    <div class="cell-sm-4">
+     <input id="PendantToolDown" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-append="%" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 mt-2 pendant-tool-single">
+    <label class="cell-sm-3 pt-1">Probe Location <span class="far fa-question-circle ml-1"
+      title="XY location of the tool probe in machine coordinates"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantToolX" type="number" style="text-align:right;" data-role="input" data-prepend="X" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantToolY" type="number" style="text-align:right;" data-role="input" data-prepend="Y" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 mt-2 pendant-tool-single">
+    <label class="cell-sm-3 pt-1">Probe Safe Height <span class="far fa-question-circle ml-1"
+      title="Safe height in machine coordinates that is used to approach the probe"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantToolZ" type="number" style="text-align:right;" data-role="input" data-prepend="Z" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 mt-2 pendant-tool-single">
+    <label class="cell-sm-3 pt-1">Randomize Location <span class="far fa-question-circle ml-1"
+      title="XY random offset to reduce wear to the probe surface"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantToolRandomXY" type="number" style="text-align:right;" data-role="input" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 pt-1 border-top bd-gray pendant-tool-dual">
+    <label class="cell-sm-6">First Pass</label>
+  </div>
+
+  <div class="row mb-2 pendant-tool-single">
+    <label class="cell-sm-3 pt-1">Seek <span class="far fa-question-circle ml-1"
+      title="Initial movement to measure the tool"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantToolSeek1T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantToolSeek1F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 pendant-tool-single">
+    <label class="cell-sm-3 pt-1">Retract <span class="far fa-question-circle ml-1"
+      title="Retraction after the tool probe was touched.
+Use short distance and slower speed if there is a second pass"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantToolRetract1T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantToolRetract1F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 pt-1 border-top bd-gray pendant-tool-dual">
+    <label class="cell-sm-6">Second Pass</label>
+  </div>
+
+  <div class="row mb-2 pendant-tool-dual">
+    <label class="cell-sm-3 pt-1">Seek <span class="far fa-question-circle ml-1"
+      title="Second movement to measure the tool. Needs to be larger than the Retract from the first pass.
+Use shorter distance and slower speed than the first pass for better accuracy"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantToolSeek2T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantToolSeek2F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+
+  <div class="row mb-2 pendant-tool-dual">
+    <label class="cell-sm-3 pt-1">Retract <span class="far fa-question-circle ml-1"
+      title="Retraction after the tool probe was touched"></span></label>
+    <div class="cell-sm-4">
+      <input id="PendantToolRetract2T" type="number" style="text-align:right;" data-role="input" data-prepend="Travel" data-append="mm" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-4">
+      <input id="PendantToolRetract2F" type="number" style="text-align:right;" data-role="input" data-prepend="Feed" data-append="mm/min" data-clear-button="false" data-editable="true" />
+    </div>
+  </div>
+</div>
+
+<div id="PendantTabMacrosContent">
+  <small class="mb-4 mt-2" style="display:block">Select up to 7 of the existing Groove Control macros to activate from the pendant.
+  Enter the macro name in the first column. In the second column you can enter a display name to show on the pendant screen. It can be up to 8 characters long.<br>
+  Check the Hold box to require the button to be pressed for 1 second (prevents accidental activation).</small>
+  
+  <div class="row mb-2">
+    <div class="cell-sm-5">
+      <input id="PendantMacroText1" data-role="input" data-prepend="#1" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-5">
+      <input id="PendantMacroLabel1" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-1">
+      <input id="PendantMacroHold1" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
+    </div>
+  </div>
+
+  <div class="row mb-2">
+    <div class="cell-sm-5">
+      <input id="PendantMacroText2" data-role="input" data-prepend="#2" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-5">
+      <input id="PendantMacroLabel2" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-1">
+      <input id="PendantMacroHold2" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
+    </div>
+  </div>
+
+  <div class="row mb-2">
+    <div class="cell-sm-5">
+      <input id="PendantMacroText3" data-role="input" data-prepend="#3" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-5">
+      <input id="PendantMacroLabel3" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-1">
+      <input id="PendantMacroHold3" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
+    </div>
+  </div>
+
+  <div class="row mb-2">
+    <div class="cell-sm-5">
+      <input id="PendantMacroText4" data-role="input" data-prepend="#4" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-5">
+      <input id="PendantMacroLabel4" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-1">
+      <input id="PendantMacroHold4" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
+    </div>
+  </div>
+  
+  <div class="row mb-2">
+    <div class="cell-sm-5">
+      <input id="PendantMacroText5" data-role="input" data-prepend="#5" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-5">
+      <input id="PendantMacroLabel5" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-1">
+      <input id="PendantMacroHold5" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
+    </div>
+  </div>
+  
+  <div class="row mb-2">
+    <div class="cell-sm-5">
+      <input id="PendantMacroText6" data-role="input" data-prepend="#6" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-5">
+      <input id="PendantMacroLabel6" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-1">
+      <input id="PendantMacroHold6" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
+    </div>
+  </div>
+  
+  <div class="row mb-2">
+    <div class="cell-sm-5">
+      <input id="PendantMacroText7" data-role="input" data-prepend="#7" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-5">
+      <input id="PendantMacroLabel7" data-role="input" data-prepend="Label" data-clear-button="false" data-editable="true" />
+    </div>
+    <div class="cell-sm-1">
+      <input id="PendantMacroHold7" type="checkbox" data-role="checkbox" data-style="2" data-caption="Hold" />
+    </div>
+  </div>
+</div>
+
+<div id="PendantTabCalibrateContent">
+  <small class="mb-4 mt-2" style="display:block;">Move the joystick on the pendant to verify it is connected. Press the Start Calibration
+  button to begin the calibration process, which will determine the range of motion and the center zone for each axis.
+  You can also enter the values manually.</small>
+
+  <div class="row mb-3 mt-5">
+    <div class="cell-sm-3 pt-3" style="display:flex; flex-direction:column;">
+      <input id="PendantSwapXY" type="checkbox" data-role="checkbox" data-style="2" data-caption="Swap X/Y" onclick="PendantSwapXY()" />
+      <input id="PendantInvertX" type="checkbox" data-role="checkbox" data-style="2" data-caption="Invert X" onclick="PendantInvertX()" />
+      <input id="PendantInvertY" type="checkbox" data-role="checkbox" data-style="2" data-caption="Invert Y" onclick="PendantInvertY()" />
+    </div>
+    <div class="cell-sm-4">
+      <canvas id="PendantCalCanvas" width="220" height="220" />
+      <span id="PendantCalCoords">X:` + JOYSTICK_HALF + `, Y:` + JOYSTICK_HALF + `</span>
+    </div>
+    <div class="cell-sm-4">
+      <button id="PendantCalibrate" class="button success" onclick="StartCalibration();">Start Calibration</button>
+      <p id="PendantCalText"></p>
+      <br>
+      <button id="PendantCalibrateCancel" class="button" onclick="CancelCalibration(false);">Cancel Calibration</button>
+    </div>
+  </div>
+
+  <div class="row pt-1 border-top bd-gray">
+    <div class="cell-sm-6 border-right bd-gray">
+      <div class="row mb-2">
+        <label class="cell-sm-6">Joystick Range <span class="far fa-question-circle ml-1"
+      title="The min and max value that the joystick can reach"></span></label>
+      </div>
+
+      <div class="row mb-2">
+        <div class="cell-sm-6">
+          <input id="PendantJoyMinX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min X" data-editable="true" onchange="RefreshJoystickSettings();"/>
+        </div>
+        <div class="cell-sm-6">
+          <input id="PendantJoyMaxX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max X" data-editable="true" onchange="RefreshJoystickSettings();"/>
+        </div>
+      </div>
+
+      <div class="row mb-2">
+        <div class="cell-sm-6">
+          <input id="PendantJoyMinY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min Y" data-editable="true" onchange="RefreshJoystickSettings();"/>
+        </div>
+        <div class="cell-sm-6">
+          <input id="PendantJoyMaxY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max Y" data-editable="true" onchange="RefreshJoystickSettings();"/>
+        </div>
+      </div>
     </div>
 
-    <div class="row mb-2">
-      <div class="cell-sm-6">
-        <input id="PendantJoyCenterMinX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min X" data-editable="true" onchange="RefreshJoystickSettings();"/>
+    <div class="cell-sm-6">
+      <div class="row mb-2">
+        <label class="cell-sm-6">Center Zone <span class="far fa-question-circle ml-1"
+      title="The size of the center zone. When the curor is inside the zone, the joystick is considered to be released.
+The calibration process uses a conservative estimate. If your joystick is more accurate, you can manually reduce the size of the center zone"></span></label>
       </div>
-      <div class="cell-sm-6">
-        <input id="PendantJoyCenterMaxX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max X" data-editable="true" onchange="RefreshJoystickSettings();"/>
-      </div>
-    </div>
 
-    <div class="row mb-2">
-      <div class="cell-sm-6">
-        <input id="PendantJoyCenterMinY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min Y" data-editable="true" onchange="RefreshJoystickSettings();"/>
+      <div class="row mb-2">
+        <div class="cell-sm-6">
+          <input id="PendantJoyCenterMinX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min X" data-editable="true" onchange="RefreshJoystickSettings();"/>
+        </div>
+        <div class="cell-sm-6">
+          <input id="PendantJoyCenterMaxX" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max X" data-editable="true" onchange="RefreshJoystickSettings();"/>
+        </div>
       </div>
-      <div class="cell-sm-6">
-        <input id="PendantJoyCenterMaxY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max Y" data-editable="true" onchange="RefreshJoystickSettings();"/>
+
+      <div class="row mb-2">
+        <div class="cell-sm-6">
+          <input id="PendantJoyCenterMinY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Min Y" data-editable="true" onchange="RefreshJoystickSettings();"/>
+        </div>
+        <div class="cell-sm-6">
+          <input id="PendantJoyCenterMaxY" type="number" style="text-align:right;" data-role="input" data-clear-button="false" data-prepend="Max Y" data-editable="true" onchange="RefreshJoystickSettings();"/>
+        </div>
       </div>
     </div>
   </div>
-</div>`
+</div></div>`;
 
 // Selects a tab in the settings. Shows/hides the necessary elements
 window.SelectSettingsTab = function(index)
 {
+	const tabMain = (index == 'main');
+	const tabLimits = (index == 'limits');
+	const tabZProbe = (index == 'zprobe');
+	const tabToolProbe = (index == 'toolprobe');
+	const tabMacros = (index == 'macros');
+	const tabCalibrate = (index == 'calibrate');
 	if (index != g_SettingsTabIndex)
 	{
-		if (index == 4 && g_PendantPort == undefined)
+		if (tabCalibrate && g_PendantPort == undefined)
 		{
 			return;
 		}
 		g_SettingsTabIndex = index;
 	}
-	var tab1 = (index == 0);
-	var tab2 = (index == 1);
-	var tab3 = (index == 2);
-	var tab4 = (index == 3);
-	var tab5 = (index == 4);
-	$('#PendantTab11,#PendantTab12,#PendantTab13,#PendantTab16,#PendantTab17,#PendantTab18,#PendantTab19,#PendantTab110,#PendantTab111').toggle(tab1);
+	$('#PendantTabMainContent').toggle(tabMain);
 
-	var safeLimitsDisabled = !$('#PendantSafeLimits').prop('checked');
-	var useSystemLimits = GROOVE_CONTROL_VERSION > 0 && $('#PendantSystemLimits').prop('checked');
-	$('#PendantSystemLimits').prop('disabled', safeLimitsDisabled);
-	$('#PendantResetSafeLimits,#PendantMinX,#PendantMaxX,#PendantMinY,#PendantMaxY,#PendantMinZ,#PendantMaxZ').prop('disabled', safeLimitsDisabled || useSystemLimits);
+	const displayUnits = $('#PendantDisplayUnits').val();
+	$('#PendantStepsMm').toggle(displayUnits != "inches");
+	$('#PendantStepsIn').toggle(displayUnits == "inches");
 
-	var displayUnits = $('#PendantDisplayUnits').val();
-	$('#PendantTab14').toggle(tab1 && displayUnits != "inches");
-	$('#PendantTab15').toggle(tab1 && displayUnits == "inches");
+	const show4axis = $('#PendantShow4Axis').prop('checked');
+	$('#PendantStepsDeg').toggle(show4axis);
 
-	var zStyle = $('#PendantZStyle').val();
-	$('#PendantTab21,#PendantTab22,#PendantTab23').toggle(tab2);
-	$('#PendantTab24,#PendantTab25,#PendantTab27,#PendantTab28').toggle(tab2 && zStyle != "default");
-	$('#PendantTab26,#PendantTab29,#PendantTab210,#PendantTab211').toggle(tab2 && zStyle == "dual");
+	$('#PendantTabLimitsContent').toggle(tabLimits);
+	const safeLimits = $('#PendantSafeLimits').val();
+	$('#PendantMinX,#PendantMaxX,#PendantMinY,#PendantMaxY,#PendantMinZ,#PendantMaxZ,#PendantMinA,#PendantMaxA').prop('disabled', safeLimits != 'custom');
+	$('#PendantMinMaxA').toggle(show4axis);
+	$('#PendantResetSafeLimits').prop('disabled', safeLimits != 'custom' || !laststatus || laststatus.comms.connectionStatus < 2);
 
-	$('#PendantTab31').toggle(tab3);
+	$('#PendantTabZProbeContent').toggle(tabZProbe);
+	const zStyle = $('#PendantZStyle').val();
+	$('.pendant-z-single').toggle(zStyle != "default");
+	$('.pendant-z-dual').toggle(zStyle == "dual");
 
-	var toolStyle = $('#PendantToolStyle').val();
-	$('#PendantTab32,#PendantTab33,#PendantTab34,#PendantTab36,#PendantTab37').toggle(tab3 && toolStyle != "disable");
-	$('#PendantTab35,#PendantTab38,#PendantTab39,#PendantTab40').toggle(tab3 && toolStyle == "dual");
+	$('#PendantTabToolProbeContent').toggle(tabToolProbe);
 
-	$('#PendantTab41,#PendantTab42,#PendantTab43,#PendantTab44,#PendantTab45,#PendantTab46,#PendantTab47,#PendantTab48').toggle(tab4);
+	const toolStyle = $('#PendantToolStyle').val();
+	$('.pendant-tool-single').toggle(toolStyle != "disable");
+	$('.pendant-tool-dual').toggle(toolStyle == "dual");
 
-	$('#PendantTab51,#PendantTab52,#PendantCalibrate,#PendantTab53').toggle(tab5);
+	$('#PendantTabMacrosContent').toggle(tabMacros);
+
+	$('#PendantTabCalibrateContent,#PendantCalibrate').toggle(tabCalibrate);
 	$('#PendantCalibrateCancel').hide();
 
-	if (tab5)
+	if (tabCalibrate)
 	{
 		StartJoystick();
 	}
@@ -2858,62 +2658,39 @@ window.SelectSettingsTab = function(index)
 	}
 }
 
-function GetDefaultSafeLimits(axis)
+function GetGrblSafeLimits(axis)
 {
-	var size;
-	var mask;
-	switch (axis)
-	{
-		case "X": size = parseFloat(grblParams.$130); mask = 1; break;
-		case "Y": size = parseFloat(grblParams.$131); mask = 2; break;
-		case "Z": size = parseFloat(grblParams.$132); mask = 4; break;
-	}
-
-	if (laststatus.comms.connectionStatus != 0 && size != undefined)
-	{
-		var homeNegative = (parseInt(grblParams.$23) & mask) != 0; // axis homes in the negative direction
-		if (laststatus.machine.firmware.features.contains('Z'))
-		{
-			return homeNegative ? {min: 0, max: size} : {min: -size, max: 0};
-		}
-		else
-		{
-			var pullOff = parseFloat(grblParams.$27);
-			return homeNegative ? {min: pullOff - size, max: 0} : {min: -size, max: -pullOff};
-		}
-	}
-	return {min: 0, max: 0};
+	const limits = computeMachineLimits(1);
+	return {min: limits["min" + axis], max: limits["max" + axis]};
 }
 
 function GetSettingsSafeLimits(settings, axis)
 {
-	var limits = settings["safeLimits" + axis];
-	return (limits.min == 0 && limits.max == 0) ? GetDefaultSafeLimits(axis) : limits;
+	const limits = settings["safeLimits" + axis];
+	return (limits.min == 0 && limits.max == 0) ? GetGrblSafeLimits(axis) : limits;
 }
 
 function GetSafeLimits(axis)
 {
-	if (GROOVE_CONTROL_VERSION > 0 && g_PendantSettings.useSystemLimits)
-	{
-		const limits = computeMachineLimits(1);
-		return {min: limits["min" + axis], max: limits["max" + axis]};
-	}
-	return GetSettingsSafeLimits(g_PendantSettings, axis);
+	return g_PendantSettings.safeLimits == 'grbl' ? GetGrblSafeLimits(axis) : GetSettingsSafeLimits(g_PendantSettings, axis);
 }
 
 window.ResetSafeLimits = function()
 {
 	if (laststatus.comms.connectionStatus != 0)
 	{
-		var limits = GetDefaultSafeLimits('X');
+		let limits = GetGrblSafeLimits('X');
 		$('#PendantMinX').val(limits.min);
 		$('#PendantMaxX').val(limits.max);
-		limits = GetDefaultSafeLimits('Y');
+		limits = GetGrblSafeLimits('Y');
 		$('#PendantMinY').val(limits.min);
 		$('#PendantMaxY').val(limits.max);
-		limits = GetDefaultSafeLimits('Z');
+		limits = GetGrblSafeLimits('Z');
 		$('#PendantMinZ').val(limits.min);
 		$('#PendantMaxZ').val(limits.max);
+		limits = GetGrblSafeLimits('A');
+		$('#PendantMinA').val(limits.min);
+		$('#PendantMaxA').val(limits.max);
 	}
 }
 
@@ -2926,14 +2703,16 @@ function ReadSettingsFromDialog(updateRomSettings)
 
 	g_PendantSettings.wheelStepsMm = $('#PendantWheelStepsMm').val().split(',').map((x) => Number(x));
 	g_PendantSettings.wheelStepsIn = $('#PendantWheelStepsIn').val().split(',').map((x) => Number(x));
+	g_PendantSettings.wheelStepsDeg = $('#PendantWheelStepsDeg').val().split(',').map((x) => Number(x));
 
-	g_PendantSettings.safeLimitsEnabled = $('#PendantSafeLimits').prop('checked');
-	g_PendantSettings.useSystemLimits = $('#PendantSystemLimits').prop('checked');
+	g_PendantSettings.safeLimits = $('#PendantSafeLimits').val();
 	g_PendantSettings.safeLimitsX = {min: Number($('#PendantMinX').val()), max: Number($('#PendantMaxX').val())};
 	g_PendantSettings.safeLimitsY = {min: Number($('#PendantMinY').val()), max: Number($('#PendantMaxY').val())};
 	g_PendantSettings.safeLimitsZ = {min: Number($('#PendantMinZ').val()), max: Number($('#PendantMaxZ').val())};
+	g_PendantSettings.safeLimitsA = {min: Number($('#PendantMinA').val()), max: Number($('#PendantMaxA').val())};
 
 	// advanced settings
+	g_PendantSettings.axisCount = $('#PendantShow4Axis').prop('checked') ? 4 : 3;
 	g_PendantSettings.pauseSpindle = $('#PendantPauseSpindle').prop('checked');
 	g_PendantSettings.jobChecklist = $('#PendantJobChecklist').val();
 	g_PendantSettings.zProbe.style = $('#PendantZStyle').val();
@@ -2956,11 +2735,11 @@ function ReadSettingsFromDialog(updateRomSettings)
 	g_PendantSettings.toolProbe.retract2 = {travel: Number($('#PendantToolRetract2T').val()), feed: Number($('#PendantToolRetract2F').val())};
 
 	// macros
-	for (var idx = 1; idx <= 7; idx++)
+	for (let idx = 1; idx <= 7; idx++)
 	{
-		var name = $('#PendantMacroText' + idx).val();
-		var label = $('#PendantMacroLabel' + idx).val();
-		var hold = $('#PendantMacroHold' + idx).prop('checked') == true;
+		const name = $('#PendantMacroText' + idx).val();
+		const label = $('#PendantMacroLabel' + idx).val();
+		const hold = $('#PendantMacroHold' + idx).prop('checked') == true;
 		g_PendantSettings["macro" + idx] = {name: name, label: label, hold: hold};
 	}
 
@@ -2977,22 +2756,21 @@ function ReadSettingsFromDialog(updateRomSettings)
 	PushSettings(updateRomSettings);
 }
 
+function UpdateSelectControl(name, value)
+{
+	const control = $(name);
+	const select = control.data('select');
+	(select || control).val(value);
+}
+
 // Updates the settings controls based on the specified collection
 function UpdateSettingsControls(settings, romSettings)
 {
 	// main settings
 	$('#PendantAutoConnect').prop('checked', settings.autoConnect);
-	var select = $('#PendantDisplayUnits').data('select');
-	if (select)
-	{
-		select.val(settings.displayUnits);
-	}
-	else
-	{
-		$('#PendantDisplayUnits').val(settings.displayUnits);
-	}
+	UpdateSelectControl('#PendantDisplayUnits', settings.displayUnits);
 
-	var steps = undefined;
+	let steps = undefined;
 	settings.wheelStepsMm.forEach(s => { steps = steps ? (steps + ", " + s.toFixed(2)) : s.toFixed(2); });
 	$('#PendantWheelStepsMm').val(steps);
 
@@ -3000,11 +2778,13 @@ function UpdateSettingsControls(settings, romSettings)
 	settings.wheelStepsIn.forEach(s => { steps = steps ? (steps + ", " + s.toFixed(3)) : s.toFixed(3); });
 	$('#PendantWheelStepsIn').val(steps);
 
-	$('#PendantSafeLimits').prop('checked', settings.safeLimitsEnabled);
-	$('#PendantSystemLimits').prop('checked', settings.useSystemLimits);
-	$('#PendantSystemLimits').parent().toggle(GROOVE_CONTROL_VERSION > 0);
+	steps = undefined;
+	settings.wheelStepsDeg.forEach(s => { steps = steps ? (steps + ", " + s.toFixed(3)) : s.toFixed(3); });
+	$('#PendantWheelStepsDeg').val(steps);
 
-	var limits = GetSettingsSafeLimits(settings, 'X');
+	UpdateSelectControl('#PendantSafeLimits', settings.safeLimits);
+
+	let limits = GetSettingsSafeLimits(settings, 'X');
 	$('#PendantMinX').val(limits.min);
 	$('#PendantMaxX').val(limits.max);
 
@@ -3016,19 +2796,16 @@ function UpdateSettingsControls(settings, romSettings)
 	$('#PendantMinZ').val(limits.min);
 	$('#PendantMaxZ').val(limits.max);
 
+	limits = GetSettingsSafeLimits(settings, 'A');
+	$('#PendantMinA').val(limits.min);
+	$('#PendantMaxA').val(limits.max);
+
 	// advanced settings
+	$('#PendantShow4Axis').prop('checked', settings.axisCount == 4);
 	$('#PendantPauseSpindle').prop('checked', settings.pauseSpindle);
 	$('#PendantJobChecklist').val(settings.jobChecklist);
 
-	var select = $('#PendantZStyle').data('select');
-	if (select)
-	{
-		select.val(settings.zProbe.style);
-	}
-	else
-	{
-		$('#PendantZStyle').val(settings.zProbe.style);
-	}
+	UpdateSelectControl('#PendantZStyle', settings.zProbe.style);
 
  	if (settings.zProbe.thickness == undefined)
 	{
@@ -3055,16 +2832,7 @@ function UpdateSettingsControls(settings, romSettings)
 	$('#PendantZRetract2T').val(settings.zProbe.retract2.travel);
 	$('#PendantZRetract2F').val(settings.zProbe.retract2.feed);
 
-
-	select = $('#PendantToolStyle').data('select');
-	if (select)
-	{
-		select.val(settings.toolProbe.style);
-	}
-	else
-	{
-		$('#PendantToolStyle').val(settings.toolProbe.style);
-	}
+	UpdateSelectControl('#PendantToolStyle', settings.toolProbe.style);
 
 	$('#PendantToolX').val(settings.toolProbe.location.X);
 	$('#PendantToolY').val(settings.toolProbe.location.Y);
@@ -3081,10 +2849,10 @@ function UpdateSettingsControls(settings, romSettings)
 	$('#PendantToolRetract2T').val(settings.toolProbe.retract2.travel);
 	$('#PendantToolRetract2F').val(settings.toolProbe.retract2.feed);
 
-	var autoComplete = [];
-	for (var i = 0; i < buttonsarray.length; i++)
+	let autoComplete = [];
+	for (let i = 0; i < buttonsarray.length; i++)
 	{
-		var button = buttonsarray[i];
+		const button = buttonsarray[i];
 		if (button.codetype == "gcode" || !button.jsrunonstartup)
 		{
 			autoComplete.push(button.title);
@@ -3092,9 +2860,9 @@ function UpdateSettingsControls(settings, romSettings)
 	}
 
 	// macros
-	for (var idx = 1; idx <= 7; idx++)
+	for (let idx = 1; idx <= 7; idx++)
 	{
-		var macro = settings["macro" + idx];
+		const macro = settings["macro" + idx];
 		$('#PendantMacroText' + idx).val(macro.name);
 		$('#PendantMacroLabel' + idx).val(macro.label);
 		$('#PendantMacroHold' + idx).prop('checked', macro.hold);
@@ -3108,12 +2876,17 @@ function UpdateSettingsControls(settings, romSettings)
 	if (romSettings)
 	{
 		$('#PendantName').val(romSettings.pendantName);
-		$('#PendantJoyMinX').val(romSettings.calibrationX[0]);
-		$('#PendantJoyMaxX').val(romSettings.calibrationX[1]);
+		$('#PendantSwapXY').prop('checked', (romSettings.calibrationX[0]&2) == 2);
+
+		$('#PendantInvertX').prop('checked', (romSettings.calibrationX[0]&1) == 1);
+		$('#PendantJoyMinX').val(romSettings.calibrationX[1]);
+		$('#PendantJoyMaxX').val(romSettings.calibrationX[4]);
 		$('#PendantJoyCenterMinX').val(romSettings.calibrationX[2]);
 		$('#PendantJoyCenterMaxX').val(romSettings.calibrationX[3]);
-		$('#PendantJoyMinY').val(romSettings.calibrationY[0]);
-		$('#PendantJoyMaxY').val(romSettings.calibrationY[1]);
+
+		$('#PendantInvertY').prop('checked', (romSettings.calibrationY[0]&1) == 1);
+		$('#PendantJoyMinY').val(romSettings.calibrationY[1]);
+		$('#PendantJoyMaxY').val(romSettings.calibrationY[4]);
 		$('#PendantJoyCenterMinY').val(romSettings.calibrationY[2]);
 		$('#PendantJoyCenterMaxY').val(romSettings.calibrationY[3]);
 	}
@@ -3159,18 +2932,18 @@ window.EditPendantSettings = function()
 	if (g_PendantPort == undefined)
 	{
 		$('#PendantName').prop('disabled', true);
-		$('#PendantTab5').prop('disabled', true);
-		$('#PendantTab5').prop('title', "Only available when the pendant is connected");
+		$('#PendantTabCalibrate').prop('disabled', true);
+		$('#PendantTabCalibrate').prop('title', "Only available when the pendant is connected");
 	}
 
 	UpdateSettingsControls(g_PendantSettings, g_PendantRomSettings);
 
-	SelectSettingsTab(0);
+	SelectSettingsTab('main');
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 
-var pendantButton = `
+const pendantButton = `
 <div class="group">
   <div>
     <button id="pendant" class="ribbon-button dropdown-toggle">
@@ -3179,7 +2952,7 @@ var pendantButton = `
           <i class="fas fa-mobile-alt fg-blue"></i>
         </span>
       </span>
-      <span class="caption grblmode">Pendant</span>
+      <span class="caption grblmode">Pendant<br>&nbsp;</span>
     </button>
     <ul class="ribbon-dropdown" data-role="dropdown" data-duration="100">
       <li class="" id="ConnectPendant" onclick="ConnectPendant();"><a href="#">Connect</a></li>
@@ -3194,7 +2967,7 @@ var pendantButton = `
 // Cleans up old instance of the plugin. useful when iterating on the code
 function CleanupOldVersion()
 {
-	if ($('#pendant'))
+	if ($('#pendant').length > 0)
 	{
 		$('#DisconnectPendant').click();
 		$('#pendant').parent().parent().remove();
@@ -3204,7 +2977,7 @@ function CleanupOldVersion()
 // Recursively merge stored settings into current if the name and type match
 function MergeSettingsRec(current, stored)
 {
-	for (var prop in stored)
+	for (let prop in stored)
 	{
 		if (prop in current && typeof(stored[prop]) == typeof(current[prop]) && Array.isArray(stored[prop]) == Array.isArray(current[prop]))
 		{
@@ -3235,7 +3008,7 @@ function InitializePendantPlugin()
 	// read settings
 	if (localStorage.getItem('PendantSettings'))
 	{
-		var settings = JSON.parse(localStorage.getItem('PendantSettings'));
+		const settings = JSON.parse(localStorage.getItem('PendantSettings'));
 		if (settings)
 		{
 			MergeSettingsRec(g_PendantSettings, settings);
@@ -3256,5 +3029,8 @@ function InitializePendantPlugin()
 	}, 1000);
 }
 
-CleanupOldVersion()
-InitializePendantPlugin()
+$(document).ready(function()
+{
+	CleanupOldVersion();
+	InitializePendantPlugin();
+});

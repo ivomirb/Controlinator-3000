@@ -148,6 +148,10 @@ private:
 
 ///////////////////////////////////////////////////////////////////////////////
 
+// 1 - Step moves to button 4, WCS is removed
+// 2 - Step moves to button 7, WCS and Back share button 4
+#define JOG_4AXIS_VARIANT 1
+
 // This screen allows for jogging the X/Y/Z axis with the wheel and the joystick
 class JogScreen : public BaseScreen
 {
@@ -163,6 +167,9 @@ public:
 	// Parses the jog step rate string from the PC - |<rate1>|<rate2> ... - up to 5
 	void ParseJogSteps( const char *str );
 
+	// Parses the angle step rate string from the PC - |<rate1>|<rate2> ... - up to 5
+	void ParseAngleSteps( const char *str );
+
 private:
 	static const uint16_t JOG_INACTIVITY_TIMER = 10000; // 10 seconds of inactivity will exit the jog screen
 
@@ -174,18 +181,24 @@ private:
 		unsigned long m_LastInputTime; // time of last user input
 		unsigned long m_ZHoldTime; // duration of holding the Z button
 		unsigned long m_StepHoldTime; // duration of holding the Step button
+#if JOG_4AXIS_VARIANT == 2
+		unsigned long m_BackHoldTime; // duration of holding the Back button
+#endif
 		unsigned long m_LastWheelTime; // time of the last sent wheel message
 		unsigned long m_LastJoystickTime; // time of last sent joystick message
-		uint8_t m_Axis : 4; // current axis - one bit for X, Y and Z
+		uint8_t m_Axis : 4; // current axis - one bit for X, Y,Z and A
 		uint8_t m_bShowStop : 1; // show the stop button
 		uint8_t m_bShowActions : 1; // show the actions to do during idle
 		uint8_t m_bShowZUp : 1; // show Z Up instead of Z
 		uint8_t m_bShowAlign : 1; // show Align instead of Step
+#if JOG_4AXIS_VARIANT == 2
+		uint8_t m_bBack4axis : 1; // show Back instead of [WCS] in 4 axis mode
+#endif
 		uint8_t m_bJoggingUp : 1;
 
 		// previous quantized joystick position
-		int8_t m_OldJoyX;
-		int8_t m_OldJoyY;
+		int16_t m_OldJoyX;
+		int16_t m_OldJoyY;
 
 #if USE_SHARED_STATE
 	};
@@ -199,28 +212,49 @@ private:
 	uint8_t m_StepRateCount : 3;
 	uint16_t m_StepRates[5];
 
+	uint8_t m_AngleIndex : 3; // current angle rate index
+	uint8_t m_AngleRateCount : 3;
+	uint16_t m_AngleRates[5];
+
 	enum
 	{
 		BUTTON_X = 0,
 		BUTTON_Y = 1,
 		BUTTON_Z = 2,
-		BUTTON_STEP = 3,
+		BUTTON_A = 3,
 		BUTTON_WCS = 4,
 		BUTTON_GOTO0 = 5,
 		BUTTON_STOP = 5,
 		BUTTON_SET0 = 6,
+
+#if JOG_4AXIS_VARIANT == 1
+		// 3 axis
+		BUTTON_STEP3 = 3,
+
+		// 4 axis
+		BUTTON_STEP4 = 4,
+
 		BUTTON_BACK = 7,
+#elif JOG_4AXIS_VARIANT == 2
+		// 3 axis
+		BUTTON_STEP3 = 3,
+		BUTTON_BACK3 = 7,
+
+		// 4 axis
+		BUTTON_STEP4 = 7,
+		BUTTON_BACK4 = 4,
+#endif
 	};
 
-	static void GetJoystick( int8_t *px, int8_t *py );
+	static void GetJoystick( int16_t *px, int16_t *py );
 	friend class ZProbeScreen;
 	friend union ScreenTimeshare;
 
 #if PARTIAL_SCREEN_UPDATE
 	struct DrawState
 	{
-		float wx, wy, wz;
-		float ox, oy, oz;
+		float wx, wy, wz, wa;
+		float ox, oy, oz, oa;
 		bool bWorkSpace;
 		bool bShowInches;
 		uint8_t axis : 4;
@@ -228,6 +262,9 @@ private:
 		uint8_t bShowActions : 1;
 		uint8_t bShowZUp : 1;
 		uint8_t bShowAlign : 1;
+#if JOG_4AXIS_VARIANT == 2
+		uint8_t bBack4axis : 1;
+#endif
 		uint8_t stepIndex : 3;
 	};
 
@@ -275,6 +312,7 @@ private:
 		BUTTON_Y = 1,
 		BUTTON_Z = 2,
 		BUTTON_HOME = 3,
+		BUTTON_A = 3,
 		BUTTON_WCS = 4,
 		BUTTON_PROBE = 5,
 		BUTTON_STOP = 5,
@@ -285,8 +323,8 @@ private:
 #if PARTIAL_SCREEN_UPDATE
 	struct DrawState
 	{
-		float wx, wy, wz;
-		float ox, oy, oz;
+		float wx, wy, wz, wa;
+		float ox, oy, oz, oa;
 		bool bWorkSpace;
 		bool bShowInches;
 		bool bCanShowStop;
@@ -381,7 +419,7 @@ private:
 #if PARTIAL_SCREEN_UPDATE
 	struct DrawState
 	{
-		float x, y, z;
+		float x, y, z, a;
 		uint16_t f, s;
 		uint16_t rf, rs;
 		bool bShowInches;
@@ -474,21 +512,17 @@ public:
 		uint8_t m_ProbeMode : 2;
 		unsigned long m_LastInputTime;
 
-#ifndef DISABLE_ZPROBE_NUDGE
 		unsigned long m_LastJoystickTime; // time of last sent joystick message
 
 		// previous quantized joystick position
-		int8_t m_OldJoyX;
-		int8_t m_OldJoyY;
-#endif
+		int16_t m_OldJoyX;
+		int16_t m_OldJoyY;
 
 #if USE_SHARED_STATE
 	};
 
 	void CancelJog( void );
-#ifndef DISABLE_ZPROBE_NUDGE
 	void CancelNudge( void );
-#endif
 
 	friend union ScreenTimeshare;
 	ActiveState *GetActiveState( void );

@@ -32,6 +32,19 @@ Issues and future developments: [/docs/future.md](/docs/future.md)
 
 ## Versions
 
+### 2.0 - December 2026
+This is a major new version with multiple breaking changes
+
+* Atmega328p is no longer supported because it doesn't have enough memory for the new features
+* Nano R4 is the preferred hardware. 4808 and 4809 targets still compile, but are not tested
+* The original OpenBuilds is no longer supported. Requires Groove Control v1.1 or later [(Groove Control is the next generation of OpenBuilds)](https://github.com/ivomirb/GrooveControl)
+
+The new features are
+
+* Support for rotary 4th axis
+* Smoother joystick movement, especially with the [optional PS5 stick](/ps5_stick/ps5_stick.md)
+* More reliable wheel movement
+
 ### 1.5 - July 2026
 * Added support for Arduino Nano R4
 * The joystick can be used on the probing screen to nudge the XY position

@@ -1,7 +1,7 @@
 #include <Arduino.h>
 #include <U8g2lib.h>
 #include <EEPROM.h>
-#if defined(__AVR_ATmega328P__) || defined(__AVR_ATmega4808__) || defined(__AVR_ATmega4809__)
+#if defined(__AVR_ATmega4808__) || defined(__AVR_ATmega4809__)
 #include <avr/wdt.h>
 #elif defined(ARDUINO_NANO_R4)
 #include <WDT.h>
@@ -37,6 +37,7 @@ void InitializeInput( void )
 	{
 		pinMode(pgm_read_byte(&g_ButtonPins[i]), INPUT_PULLUP);
 	}
+	analogReadResolution(JOYSTICK_BITS);
 	pinMode(g_JoyPinX, INPUT);
 	pinMode(g_JoyPinY, INPUT);
 }
