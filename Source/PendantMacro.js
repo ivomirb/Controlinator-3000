@@ -55,7 +55,7 @@ const GROOVE_CONTROL_VERSION = ((typeof APP_NAME == "string") && APP_NAME == "Gr
 
 if (GROOVE_CONTROL_VERSION < 1001)
 {
-	throw "The pendant requires Groove Control v1.001 or higher";
+	throw "The pendant requires Groove Control v1.1.0 or higher";
 }
 
 var g_PendantPort;
@@ -219,10 +219,17 @@ function GenerateStatusString(s)
 		+ (g_TargetSpeedRate != undefined ? g_TargetSpeedRate : s.machine.overrides.spindleOverride.toFixed(0)) + ","
 		+ s.machine.overrides.realFeed.toFixed(0) + ","
 		+ s.machine.overrides.realSpindle.toFixed(0);
-	if (status == g_StatusMap.Run && g_JobProgress != undefined)
+
+	if (status == g_StatusMap.Run)
 	{
-		str += "|" + g_JobProgress.toFixed(0);
+		const hasProgress = GROOVE_CONTROL_VERSION < 1002 ? (g_JobProgress != undefined) : s.misc.jobIsJob;
+		if (hasProgress)
+		{
+			const progress = GROOVE_CONTROL_VERSION < 1002 ? g_JobProgress : commonWidgetState.progress;
+			str += "|" + progress.toFixed(0);
+		}
 	}
+
 	return str;
 }
 
@@ -246,8 +253,9 @@ function GenerateStatus2String(s)
 	}
 
 	// secondary status string - STATUS2:[J][H][P]<tlo>offsetX,offsetY,offsetZ
+	const jobRunning = GROOVE_CONTROL_VERSION < 1002 ? !!lastJobStartTime : s.misc.jobIsJob;
 	let str = "STATUS2:"
-		+ (lastJobStartTime ? "J" : "")
+		+ (jobRunning ? "J" : "")
 		+ (s.machine.modals.homedRecently ? "H" : "")
 		+ (s.machine.inputs.includes('P') ? "P" : "")
 		+ tlo
@@ -311,6 +319,11 @@ function HandleJobComplete(data)
 	if (g_PendantPort == undefined)
 	{
 		return;
+	}
+
+	if (data.isJob === false)
+	{
+		return; // v 1.2 has explicit isJob
 	}
 
 	if (!data.failed && data.jobStartTime && data.jobEndTime && laststatus.comms.runStatus != "Alarm")
@@ -742,8 +755,7 @@ function HandleJogCommand(command)
 		}
 		else if (g_JogXYSettings)
 		{
-			g_JogXYSettings = false;
-			socket.emit('analogJog', {stop: true});
+			ClearJogXY();
 		}
 		return;
 	}
@@ -755,7 +767,7 @@ function HandleJobMenu()
 	if ($('#runBtn').attr('disabled'))
 	{
 		ShowPendantDialog({
-			text: ["No job is selected"],
+			text: ["No job is loaded"],
 			rButton: ["Back"],
 		});
 		return;
