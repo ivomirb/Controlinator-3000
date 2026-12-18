@@ -164,6 +164,16 @@ function EscapeHtml(string)
 	return string.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#039;');
 }
 
+function pendantLog(string)
+{
+	printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>" + EscapeHtml(string) + "</span>");
+}
+
+function pendantLogHtml(string)
+{
+	printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>" + string + "</span>");
+}
+
 // Constructs a container with the default settings stored in the pendant's ROM
 function GetDefaultRomSettings()
 {
@@ -810,7 +820,7 @@ function HandleJobCommand(command)
 		if (!$('#runBtn').attr('disabled'))
 		{
 			runJobFile();
-			printLog("Pendant: Run job");
+			pendantLog("Pendant: Run job");
 		}
 	}
 	else if (command == "PAUSE")
@@ -820,22 +830,22 @@ function HandleJobCommand(command)
 		{
 			socket.emit('serialInject', String.fromCharCode(0x84));
 		}
-		printLog("Pendant: Pause job");
+		pendantLog("Pendant: Pause job");
 	}
 	else if (command == "RPM0")
 	{
 		socket.emit('serialInject', String.fromCharCode(0x84));
-		printLog("Pendant: Stop spindle");
+		pendantLog("Pendant: Stop spindle");
 	}
 	else if (command == "RESUME")
 	{
 		socket.emit('resume');
-		printLog("Pendant: Resume job");
+		pendantLog("Pendant: Resume job");
 	}
 	else if (command == "STOP")
 	{
 		socket.emit('stop', 'stop');
-		printLog("Pendant: Stop job");
+		pendantLog("Pendant: Stop job");
 	}
 }
 
@@ -916,9 +926,11 @@ function HandleProbeJobComplete(probeType, probeZ)
 	}
 	else if (probeType == 3)
 	{
+		// measure Z
 		const zProbeThickness = g_PendantSettings.zProbe.thickness != undefined ? g_PendantSettings.zProbe.thickness : localStorage.getItem('z0platethickness');
 		probeZ = (probeZ - zProbeThickness - laststatus.machine.position.offset.z).toFixed(3);
 		showZ = true;
+		pendantLog("Measured Z: " + probeZ + " mm");
 	}
 
 	let text = [];
@@ -1033,7 +1045,8 @@ function HandleProbeCommand(command)
 			{
 				if (SAFE_PROBE_JOG)
 				{
-					gcode = "G38.3 G21 G90 Z" + (limits.min - laststatus.machine.position.offset.z).toFixed(3) + " F" + feed.toFixed(0);
+					// G53 can't be used with G38.3, so convert limits.min to work space. Due to rounding error, add 0.1mm to stay within the soft limits
+					gcode = "G38.3 G21 G90 Z" + (limits.min - laststatus.machine.position.offset.z + 0.1).toFixed(3) + " F" + feed.toFixed(0);
 				}
 				else
 				{
@@ -1643,18 +1656,17 @@ function TryComHandler(data)
 {
 	if (data.startsWith("DANT:"))
 	{
-		const html = EscapeHtml(g_CurrentTryPort.path);
 		const ver = data.substring(5);
 		if (ver != PENDANT_VERSION)
 		{
-			printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>Found pendant on port " + html + ", but it is version " + ver + " instead of " + PENDANT_VERSION + "</span>")
+			pendantLog("Found pendant on port " + g_CurrentTryPort.path + ", but it is version " + ver + " instead of " + PENDANT_VERSION);
 		}
 		else
 		{
 			// handshake received, complete the connection
 			clearTimeout(g_CurrentTryTimer);
 			g_PendantPort = g_CurrentTryPort;
-			printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>Connected on port " + html + "</span>")
+			pendantLog("Connected on port " + g_CurrentTryPort.path);
 			$('#pendant > span.icon > span > svg > path').attr('fill', 'currentColor');
 			$('#DisconnectPendant').removeClass('disabled');
 
@@ -1662,14 +1674,14 @@ function TryComHandler(data)
 			g_CurrentTryParser.on('data', PendantComHandler);
 			g_PendantPort.on('close', function()
 			{
-				printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>Port disconnected</span>")
+				pendantLog("Port disconnected");
 				DisconnectPendant();
 			});
 			g_PendantPort.on('error', function(err)
 			{
 				if (err.message != "Port is not open")
 				{
-					printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-red'>Port error: " + err.message + "</span>")
+					pendantLog("Port error: " + err.message);
 				}
 			});
 			socket.on('status', HandleStatus);
@@ -1740,7 +1752,7 @@ function TryNextPort()
 	if (g_ComPorts.length == 0)
 	{
 		g_ComPorts = undefined;
-		printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>Failed to find a pendant</span>")
+		pendantLog("Failed to find a pendant")
 		$('#ConnectPendant').removeClass('disabled');
 	}
 	else
@@ -1785,7 +1797,7 @@ window.ConnectPendant = function()
 		addReloadHandler(ReloadHandler);
 		$('#ConnectPendant').addClass('disabled');
 		$('#DisconnectPendant').addClass('disabled');
-		printLog("<span class='fg-darkRed'>[ pendant ] </span><span class='fg-blue'>Looking for pendant...</span>")
+		pendantLog("Looking for pendant...")
 		SerialPort.list().then(function(ports)
 			{
 				g_ComPorts = ports.map((x) => x.path);
