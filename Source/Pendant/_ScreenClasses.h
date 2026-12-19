@@ -103,6 +103,8 @@ public:
 	// value is: 1 - left button, 2 - right button, 0 - dialog closed for other reasons (alarm? disconnect?)
 	void SendResponse( uint8_t button );
 
+	void Dismiss( void ) { CloseScreen(); }
+
 private:
 	static const int MAX_BUTTON_SIZE = 14;
 

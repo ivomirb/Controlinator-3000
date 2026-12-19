@@ -814,24 +814,36 @@ function HandleJobWarning(tag, onIgnore, onAbort)
 		return false;
 	}
 
-	let dialog = Metro.dialog.create({
+	let dialog = metroTopDialog({
 		title: "Job Warning",
 		content: "Pendant is waiting for input",
 		clsDialog: 'dark',
+		actions: [{
+			caption: "Dismiss",
+			cls: "js-dialog-close",
+			onclick: function()
+			{
+				WritePort("DIALOG:0");
+				onAbort();
+			}
+		}]
 	});
 
 	ShowPendantDialog({
 		title: "Job Warning",
 		text: text,
-		lButton: ["!IGNORE", function() {
+		lButton: ["!IGNORE", function()
+		{
 			Metro.dialog.close(dialog);
 			onIgnore();
 		}],
-		rButton: ["ABORT", function() {
+		rButton: ["ABORT", function()
+		{
 			Metro.dialog.close(dialog);
 			onAbort();
 		}],
 	});
+
 	return true;
 }
 

@@ -334,8 +334,18 @@ void ProcessCommand( const char *command, unsigned long time )
 	{
 		if (!g_bWDTCrash)
 		{
-			g_DialogScreen.Activate(time);
-			g_DialogScreen.ParseDialog(command + 7);
+			if (strcmp(command + 7, "0") == 0)
+			{
+				if (g_DialogScreen.IsActive())
+				{
+					g_DialogScreen.Dismiss();
+				}
+			}
+			else
+			{
+				g_DialogScreen.Activate(time);
+				g_DialogScreen.ParseDialog(command + 7);
+			}
 		}
 		return;
 	}
