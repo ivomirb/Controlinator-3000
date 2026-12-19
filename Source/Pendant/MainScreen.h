@@ -157,6 +157,6 @@ void MainScreen::Update( unsigned long time )
 	}
 	else if (g_bJobRunning && button == BUTTON_JOB)
 	{
-		g_RunScreen.Activate(time);
+		g_RunScreen.Activate(time, RunScreen::EVENT_STARTED);
 	}
 }

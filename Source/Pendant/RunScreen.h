@@ -315,11 +315,10 @@ void RunScreen::Update( unsigned long time )
 					{
 						Serial.print(g_StrJOB);
 						Serial.println(g_StrSTART);
-						m_JobState = JOB_STARTED;
 						return;
 					}
 				}
-				else if (m_JobState == JOB_STOPPED || m_JobState == JOB_RUNNING)
+				else if (m_JobState == JOB_STOPPED)
 				{
 					CloseScreen();
 					return;
@@ -335,11 +334,29 @@ void RunScreen::Update( unsigned long time )
 	}
 }
 
-void RunScreen::Activate( unsigned long time )
+void RunScreen::Activate( unsigned long time, RunEvent event )
 {
-	BaseScreen::Activate(time);
-	m_Override = 0;
-	m_OverrideTimer = 0;
-	m_JobState = JOB_NOT_STARTED;
-	EncoderDrainValue();
+	if (event == EVENT_STARTING && IsActive())
+	{
+		m_JobState = JOB_STARTED;
+	}
+	else if (event == EVENT_START_ABORTED && IsActive())
+	{
+		CloseScreen();
+	}
+	else if (event == EVENT_COMPLETE && IsActive())
+	{
+		m_JobState = JOB_STOPPED;
+	}
+	else if (event == EVENT_ENTER || event == EVENT_STARTED)
+	{
+		if (!IsActive())
+		{
+			BaseScreen::Activate(time);
+			m_Override = 0;
+			m_OverrideTimer = 0;
+			EncoderDrainValue();
+		}
+		m_JobState = event == EVENT_STARTED ? JOB_RUNNING : JOB_NOT_STARTED;
+	}
 }

@@ -370,9 +370,18 @@ private:
 class RunScreen : public BaseScreen
 {
 public:
+	enum RunEvent
+	{
+		EVENT_ENTER,
+		EVENT_STARTING,
+		EVENT_START_ABORTED,
+		EVENT_STARTED,
+		EVENT_COMPLETE,
+	};
+
 	virtual void Draw( void ) override;
 	virtual void Update( unsigned long time ) override;
-	virtual void Activate( unsigned long time ) override;
+	virtual void Activate( unsigned long time, RunEvent event );
 
 private:
 	enum

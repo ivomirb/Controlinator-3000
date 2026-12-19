@@ -1,4 +1,4 @@
-#define PENDANT_VERSION "2.0" // must match Pendant.js
+#define PENDANT_VERSION "2.1" // must match Pendant.js
 #define PENDANT_BAUD_RATE 115200 // must match Pendant.js
 
 #include "Config.h"
@@ -340,9 +340,9 @@ void ProcessCommand( const char *command, unsigned long time )
 		return;
 	}
 
-	if (strcmp(command, "JOBSCREEN") == 0)
+	if (strncmp(command, "JOBSCREEN:", 10) == 0)
 	{
-		g_RunScreen.Activate(time);
+		g_RunScreen.Activate(time, (RunScreen::RunEvent)(command[10] - '0'));
 		return;
 	}
 
@@ -471,7 +471,7 @@ void loop( void )
 #endif
 			if (g_MainScreen.IsActive() && g_bJobRunning)
 			{
-				g_RunScreen.Activate(time);
+				g_RunScreen.Activate(time, RunScreen::EVENT_STARTED);
 			}
 		}
 	}

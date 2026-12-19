@@ -31,7 +31,7 @@ const WHEEL_OVERRIDE_STEP = 5; // 5% per click
 const WHEEL_JOG_STOP_TIME = 500; // 500ms seems like a good value
 
 // These must match Main.h
-const PENDANT_VERSION = "2.0";
+const PENDANT_VERSION = "2.1";
 const PENDANT_BAUD_RATE = 115200;
 
 // Must match Config.h
@@ -53,9 +53,9 @@ const {
 
 const GROOVE_CONTROL_VERSION = ((typeof APP_NAME == "string") && APP_NAME == "Groove Control") ? APP_VERSION : 0;
 
-if (GROOVE_CONTROL_VERSION < 1001)
+if (GROOVE_CONTROL_VERSION < 1002)
 {
-	throw "The pendant requires Groove Control v1.1.0 or higher";
+	throw "The pendant requires Groove Control v1.2.0 or higher";
 }
 
 var g_PendantPort;
@@ -68,7 +68,7 @@ const CHAR_ACK = String.fromCharCode(0x1F);
 const MAX_MESSAGE_LENGTH = 50; // send up to 50 bytes to the pendant and then wait for ACK. Arduino has only 64 bytes of buffer for the serial connection
 
 var g_StatusCounter = 0;
-var g_JobProgress;
+var g_bJobRuning = false;
 // Status cache - store the last sent value to avoid spamming when nothing changes
 var g_LastStatusStr = undefined;
 var g_LastStatus2Str = undefined;
@@ -230,14 +230,9 @@ function GenerateStatusString(s)
 		+ s.machine.overrides.realFeed.toFixed(0) + ","
 		+ s.machine.overrides.realSpindle.toFixed(0);
 
-	if (status == g_StatusMap.Run)
+	if (status == g_StatusMap.Run && s.misc.jobIsJob)
 	{
-		const hasProgress = GROOVE_CONTROL_VERSION < 1002 ? (g_JobProgress != undefined) : s.misc.jobIsJob;
-		if (hasProgress)
-		{
-			const progress = GROOVE_CONTROL_VERSION < 1002 ? g_JobProgress : commonWidgetState.progress;
-			str += "|" + progress.toFixed(0);
-		}
+		str += "|" + commonWidgetState.progress.toFixed(0);
 	}
 
 	return str;
@@ -263,9 +258,8 @@ function GenerateStatus2String(s)
 	}
 
 	// secondary status string - STATUS2:[J][H][P]<tlo>offsetX,offsetY,offsetZ
-	const jobRunning = GROOVE_CONTROL_VERSION < 1002 ? !!lastJobStartTime : s.misc.jobIsJob;
 	let str = "STATUS2:"
-		+ (jobRunning ? "J" : "")
+		+ (g_bJobRuning ? "J" : "")
 		+ (s.machine.modals.homedRecently ? "H" : "")
 		+ (s.machine.inputs.includes('P') ? "P" : "")
 		+ tlo
@@ -308,56 +302,45 @@ function HandleStatus(status)
 	PushStatus(status);
 }
 
-// Handles progress update
-function HandleQueueStatus(data)
-{
-	const left = data[0];
-	const total = data[1];
-	const done = total - left;
-	g_JobProgress = done / total * 100;
-}
-
 // Handles the job completion event
 function HandleJobComplete(data)
 {
-	if (COM_LOG_LEVEL >= 1 && (data.jobStartTime || data.jobCompletedMsg.length > 0))
+	if (!data.failed && laststatus.comms.runStatus != "Alarm")
 	{
-		console.log("JOB COMPLETED", data);
-	}
-
-	g_JobProgress = undefined;
-	if (g_PendantPort == undefined)
-	{
-		return;
-	}
-
-	if (data.isJob === false)
-	{
-		return; // v 1.2 has explicit isJob
-	}
-
-	if (!data.failed && data.jobStartTime && data.jobEndTime && laststatus.comms.runStatus != "Alarm")
-	{
-		// this is a real job
-		const runTime = data.jobEndTime - data.jobStartTime;
-		let seconds = Math.floor((runTime / 1000) % 60);
-		let minutes = Math.floor((runTime / (1000 * 60)) % 60);
-		let hours = Math.floor((runTime / (1000 * 60 * 60)) % 24);
-
-		hours = (hours < 10) ? "0" + hours : hours;
-		minutes = (minutes < 10) ? "0" + minutes : minutes;
-		seconds = (seconds < 10) ? "0" + seconds : seconds;
-
 		ShowPendantDialog({
 			title: "Done",
 			text: [
 				"Job completed",
 				"successfully",
-				"in " + hours + "h " + minutes + "m " + seconds + "s"
+				"in " + msToTime(data.jobEndTime - data.jobStartTime)
 				],
 			rButton: ["OK"],
 		});
-		return;
+	}
+}
+
+function HandleJobEvent(data)
+{
+	switch (data.event)
+	{
+		case 'starting':
+			WritePort("JOBSCREEN:1");
+			break;
+
+		case 'startAborted':
+			WritePort("JOBSCREEN:2");
+			break;
+
+		case 'started':
+			WritePort("JOBSCREEN:3");
+			g_bJobRuning = true;
+			break;
+
+		case 'complete':
+			HandleJobComplete(data);
+			WritePort("JOBSCREEN:4");
+			g_bJobRuning = false;
+			break;
 	}
 }
 
@@ -776,8 +759,10 @@ function HandleJobMenu()
 {
 	if ($('#runBtn').attr('disabled'))
 	{
+		const hasJob = (useEditor && editor && editor.session.getLength() > 1) || (!useEditor && currentGcode != "");
+		const text = hasJob ? ["A job cannot run", "at this time"] : ["No job is loaded"];
 		ShowPendantDialog({
-			text: ["No job is loaded"],
+			text: text,
 			rButton: ["Back"],
 		});
 		return;
@@ -802,14 +787,52 @@ function HandleJobMenuPart2()
 		ShowPendantDialog({
 			title: "Job Checklist",
 			text: text,
-			lButton: ["!@", function () { WritePort("JOBSCREEN"); }],
+			lButton: ["!@", function () { WritePort("JOBSCREEN:0"); }],
 			rButton: ["Back"],
 		});
 	}
 	else
 	{
-		WritePort("JOBSCREEN");
+		WritePort("JOBSCREEN:0");
 	}
+}
+
+function HandleJobWarning(tag, onIgnore, onAbort)
+{
+	if (!g_PendantPort) return false;
+	let text;
+	if (tag.startsWith('homing'))
+	{
+		text = ["The job uses " + tag.slice(6), "and needs homing"];
+	}
+	else if (tag.startsWith('limits'))
+	{
+		text = ["The job exceeds", "machine limits", "on " + tag.slice(6)];
+	}
+	else
+	{
+		return false;
+	}
+
+	let dialog = Metro.dialog.create({
+		title: "Job Warning",
+		content: "Pendant is waiting for input",
+		clsDialog: 'dark',
+	});
+
+	ShowPendantDialog({
+		title: "Job Warning",
+		text: text,
+		lButton: ["!IGNORE", function() {
+			Metro.dialog.close(dialog);
+			onIgnore();
+		}],
+		rButton: ["ABORT", function() {
+			Metro.dialog.close(dialog);
+			onAbort();
+		}],
+	});
+	return true;
 }
 
 // Handles the job commands
@@ -819,7 +842,8 @@ function HandleJobCommand(command)
 	{
 		if (!$('#runBtn').attr('disabled'))
 		{
-			runJobFile();
+			
+			runJobFile({jobWarningDialog: HandleJobWarning});
 			pendantLog("Pendant: Run job");
 		}
 	}
@@ -978,9 +1002,9 @@ function HandleProbeCommand(command)
 						"Machine has to",
 						"be homed before",
 						"using tool probe."],
-						lButton: ["!IGNORE", function() { WritePort("PROBESCREEN:" + probeType); SetupProbeMode(probeType); }],
-						rButton: ["OK"],
-					});
+					lButton: ["!IGNORE", function() { WritePort("PROBESCREEN:" + probeType); SetupProbeMode(probeType); }],
+					rButton: ["OK"],
+				});
 				return;
 			}
 			SetupProbeMode(probeType);
@@ -1685,8 +1709,7 @@ function TryComHandler(data)
 				}
 			});
 			socket.on('status', HandleStatus);
-			socket.on('queueCount', HandleQueueStatus);
-			socket.on('jobComplete', HandleJobComplete);
+			grooveEvents.on('job', HandleJobEvent);
 
 			g_CurrentTryPort = undefined;
 			g_CurrentTryParser = undefined;
@@ -1828,9 +1851,8 @@ window.DisconnectPendant = function()
 	$('#pendant > span.icon > span > svg > path').attr('fill', 'silver');
 	$('#DisconnectPendant').addClass('disabled');
 	socket.off('status', HandleStatus);
-	socket.off('queueCount', HandleQueueStatus);
-	socket.off('jobComplete', HandleJobComplete);
 	socket.off('prbResult');
+	grooveEvents.off('job', HandleJobEvent);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
