@@ -820,6 +820,13 @@ function HandleJobWarning(tag, onIgnore, onAbort)
 {
 	if (!g_PendantPort) return false;
 	let text;
+
+	if (tag == "")
+	{
+		WritePort("DIALOG:0");
+		return true;
+	}
+
 	if (tag.startsWith('homing'))
 	{
 		text = ["The job uses " + tag.slice(6), "and needs homing"];
@@ -833,37 +840,14 @@ function HandleJobWarning(tag, onIgnore, onAbort)
 		return false;
 	}
 
-	let dialog = metroTopDialog({
-		title: "Job Warning",
-		content: "Pendant is waiting for input",
-		clsDialog: 'dark',
-		actions: [{
-			caption: "Dismiss",
-			cls: "js-dialog-close",
-			onclick: function()
-			{
-				WritePort("DIALOG:0");
-				onAbort();
-			}
-		}]
-	});
-
 	ShowPendantDialog({
 		title: "Job Warning",
 		text: text,
-		lButton: ["!IGNORE", function()
-		{
-			Metro.dialog.close(dialog);
-			onIgnore();
-		}],
-		rButton: ["ABORT", function()
-		{
-			Metro.dialog.close(dialog);
-			onAbort();
-		}],
+		lButton: ["!IGNORE", onIgnore],
+		rButton: ["ABORT", onAbort],
 	});
 
-	return true;
+	return false;
 }
 
 // Handles the job commands
@@ -874,7 +858,7 @@ function HandleJobCommand(command)
 		if (!$('#runBtn').attr('disabled'))
 		{
 			
-			runJobFile({jobWarningDialog: HandleJobWarning});
+			runJobFile({onJobWarning: HandleJobWarning});
 			pendantLog("Pendant: Run job");
 		}
 	}
