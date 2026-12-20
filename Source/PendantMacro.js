@@ -230,7 +230,7 @@ function GenerateStatusString(s)
 		+ s.machine.overrides.realFeed.toFixed(0) + ","
 		+ s.machine.overrides.realSpindle.toFixed(0);
 
-	if (status == g_StatusMap.Run && s.misc.jobIsJob)
+	if (status == g_StatusMap.Run && g_bJobRuning)
 	{
 		str += "|" + commonWidgetState.progress.toFixed(0);
 	}
@@ -321,26 +321,38 @@ function HandleJobComplete(data)
 
 function HandleJobEvent(data)
 {
-	switch (data.event)
+	if (g_PendantPort)
 	{
-		case 'starting':
-			WritePort("JOBSCREEN:1");
-			break;
+		switch (data.event)
+		{
+			case 'starting':
+				WritePort("JOBSCREEN:1");
+				break;
 
-		case 'startAborted':
-			WritePort("JOBSCREEN:2");
-			break;
+			case 'startAborted':
+				WritePort("JOBSCREEN:2");
+				break;
 
-		case 'started':
-			WritePort("JOBSCREEN:3");
-			g_bJobRuning = true;
-			break;
+			case 'started':
+				WritePort("JOBSCREEN:3");
+				g_bJobRuning = true;
+				break;
 
-		case 'complete':
-			HandleJobComplete(data);
-			WritePort("JOBSCREEN:4");
-			g_bJobRuning = false;
-			break;
+			case 'complete':
+				HandleJobComplete(data);
+				WritePort("JOBSCREEN:4");
+				g_bJobRuning = false;
+				break;
+		}
+	}
+	else
+	{
+		// when the port is disconnected, just keep track of the job state
+		switch (data.event)
+		{
+			case 'started': g_bJobRuning = true; break;
+			case 'complete': g_bJobRuning = false; break;
+		}
 	}
 }
 
@@ -1728,7 +1740,6 @@ function TryComHandler(data)
 				}
 			});
 			socket.on('status', HandleStatus);
-			grooveEvents.on('job', HandleJobEvent);
 
 			g_CurrentTryPort = undefined;
 			g_CurrentTryParser = undefined;
@@ -1871,7 +1882,6 @@ window.DisconnectPendant = function()
 	$('#DisconnectPendant').addClass('disabled');
 	socket.off('status', HandleStatus);
 	socket.off('prbResult');
-	grooveEvents.off('job', HandleJobEvent);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -3037,6 +3047,11 @@ function CleanupOldVersion()
 		$('#DisconnectPendant').click();
 		$('#pendant').parent().parent().remove();
 	}
+
+	if (window.oldPendantHandleJobEvent) {
+		grooveEvents.off('job', window.oldPendantHandleJobEvent);
+		window.oldPendantHandleJobEvent = undefined;
+	}
 }
 
 // Recursively merge stored settings into current if the name and type match
@@ -3081,6 +3096,9 @@ function InitializePendantPlugin()
 
 		$('#DisconnectPendant').on('click', DisconnectPendant);
 	}
+
+	grooveEvents.on('job', HandleJobEvent);
+	window.oldPendantHandleJobEvent = HandleJobEvent;
 
 	// delay auto connect for 1 second to allow systems to initialize
 	setTimeout(function()
