@@ -542,11 +542,17 @@ function ClampSafeAbsoluteMove(value, delta, axis, bInches)
 // Jogging with joystick
 var g_JogJoystick = {X: 0, Y: 0}; // last received joystick position
 var g_JogXYSettings = false;
+var g_JogLastXYTime = undefined;
 
 function TickJogXY()
 {
 	if (g_JogXYSettings)
 	{
+		if (Date.now() > g_JogLastXYTime + 500) {
+			ClearJogXY();
+			return;
+		}
+
 		socket.emit('analogJog', {dx: g_JogJoystick.X, dy: g_JogJoystick.Y, dz: 0, settings: g_JogXYSettings});
 		requestAnimationFrame(TickJogXY);
 	}
@@ -723,6 +729,7 @@ function HandleJogCommand(command)
 		const xy = command.substring(3).split(',').map((x) => parseFloat(x));
 		if (xy[0] != 0 || xy[1] != 0)
 		{
+			g_JogLastXYTime = Date.now();
 			if (!g_JogXYSettings)
 			{
 				const limitsX = GetSafeLimits('X');

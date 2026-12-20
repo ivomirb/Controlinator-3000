@@ -1,5 +1,6 @@
 const int WHEEL_UPDATE_TIME = 100; // don't send wheel updates more than once every 100ms
-const int JOYSTICK_UPDATE_TIME = 10; // don't send joystick updates more than once every 10ms
+const int JOYSTICK_UPDATE_MIN_TIME = 10; // don't send joystick updates more than once every 10ms
+const int JOYSTICK_UPDATE_MAX_TIME = 200; // send joystick updates at least once every 200ms
 
 const char g_AxisName[9] = {' ', 'X', 'Y', ' ', 'Z', ' ', ' ', ' ', 'A'};
 
@@ -507,11 +508,12 @@ void JogScreen::Update( unsigned long time )
 		{
 			pState->m_LastInputTime = time;
 		}
-		if (pState->m_OldJoyX != x || pState->m_OldJoyY != y)
+		if (pState->m_OldJoyX != x || pState->m_OldJoyY != y ||
+			((x != 0 || y != 0) && time - pState->m_LastJoystickTime >= JOYSTICK_UPDATE_MAX_TIME))
 		{
 			int32_t d1 = pState->m_OldJoyX * pState->m_OldJoyX + pState->m_OldJoyY * pState->m_OldJoyY;
 			int32_t d2 = x * x + y * y;
-			if ((x == 0 && y == 0) || d2 > d1 || time - pState->m_LastJoystickTime >= JOYSTICK_UPDATE_TIME)
+			if ((x == 0 && y == 0) || d2 > d1 || time - pState->m_LastJoystickTime >= JOYSTICK_UPDATE_MIN_TIME)
 			{
 				pState->m_OldJoyX = x;
 				pState->m_OldJoyY = y;
@@ -520,10 +522,6 @@ void JogScreen::Update( unsigned long time )
 				Sprintf(g_TextBuf, "JXY%d,%d", x, y);
 				Serial.println(g_TextBuf);
 			}
-		}
-		else if (x != 0 || y != 0)
-		{
-			pState->m_LastJoystickTime = time; // reset timer if the joystick hasn't moved
 		}
 	}
 
